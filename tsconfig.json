@@ -1,0 +1,29 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "examples/shop"
+    },
+    {
+      "path": "packages/causet"
+    },
+    {
+      "path": "packages/causet-reporting"
+    },
+    {
+      "path": "examples/p2p"
+    },
+    {
+      "path": "examples/p2p-node"
+    },
+    {
+      "path": "examples/chain-placement"
+    },
+    {
+      "path": "examples/wallet-send"
+    },
+    {
+      "path": "test"
+    }
+  ]
+}

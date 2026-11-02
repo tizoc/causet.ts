@@ -1,0 +1,13 @@
+{
+  "name": "shop",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "dependencies": {
+    "causet": "workspace:*"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test test/shop.test.ts"
+  }
+}

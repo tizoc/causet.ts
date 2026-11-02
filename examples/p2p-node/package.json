@@ -1,0 +1,16 @@
+{
+  "name": "p2p-node",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "causet": "workspace:*",
+    "p2p": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=dot \"test/**/*.test.ts\""
+  }
+}

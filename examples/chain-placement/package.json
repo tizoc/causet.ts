@@ -1,0 +1,15 @@
+{
+  "name": "chain-placement",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "causet": "workspace:*"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=dot \"test/**/*.test.ts\""
+  }
+}

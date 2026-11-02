@@ -1,0 +1,74 @@
+{
+  "name": "causet",
+  "version": "0.0.0",
+  "description": "Event-driven systems as explicit, composable state machines, with deterministic simulation built in.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./test": "./src/test/index.ts",
+    "./observers": "./src/observers/index.ts",
+    "./hosting": "./src/hosting/index.ts",
+    "./invariants": "./src/invariants/index.ts",
+    "./projection": "./src/projection/index.ts",
+    "./guide": "./src/guide/shop.ts"
+  },
+  "files": [
+    "dist/src",
+    "src"
+  ],
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/src/index.d.ts",
+        "default": "./dist/src/index.js"
+      },
+      "./test": {
+        "types": "./dist/src/test/index.d.ts",
+        "default": "./dist/src/test/index.js"
+      },
+      "./observers": {
+        "types": "./dist/src/observers/index.d.ts",
+        "default": "./dist/src/observers/index.js"
+      },
+      "./hosting": {
+        "types": "./dist/src/hosting/index.d.ts",
+        "default": "./dist/src/hosting/index.js"
+      },
+      "./invariants": {
+        "types": "./dist/src/invariants/index.d.ts",
+        "default": "./dist/src/invariants/index.js"
+      },
+      "./projection": {
+        "types": "./dist/src/projection/index.d.ts",
+        "default": "./dist/src/projection/index.js"
+      },
+      "./guide": {
+        "types": "./dist/src/guide/shop.d.ts",
+        "default": "./dist/src/guide/shop.js"
+      }
+    }
+  },
+  "scripts": {
+    "prepack": "tsc -b",
+    "test": "node --test --test-reporter=dot \"test/**/*.test.ts\" && node scripts/doctest.ts",
+    "bench": "node bench/baseline.ts",
+    "doctest": "node scripts/doctest.ts"
+  },
+  "devDependencies": {
+    "causet-reporting": "workspace:*"
+  },
+  "author": "Bruno Deferrari <utizoc@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tizoc/causet.ts.git",
+    "directory": "packages/causet"
+  },
+  "homepage": "https://tizoc.github.io/causet/",
+  "bugs": {
+    "url": "https://github.com/tizoc/causet.ts/issues"
+  }
+}
