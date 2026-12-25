@@ -445,3 +445,24 @@ test("a harness supplies each reducer's facts", () => {
   assert.deepEqual(state, [facts(8), facts(9)]);
   assert.throws(() => harness.reduce(worker, state, take(1)), /never supplied/);
 });
+
+test("a harness refuses to give one component's facts to another", () => {
+  const counter = component<number, undefined, { readonly step: number }>()({
+    name: "counter",
+    actions: appAction,
+    readsFacts: true,
+    reduce(ctx) {
+      ctx.update((n) => n + ctx.facts.step);
+    },
+  });
+  const harness = new Harness();
+  harness.facts(worker, { limit: 1, asked: 2 });
+  assert.throws(
+    () => harness.reduce(counter, 0, { kind: "app.raise" }),
+    /facts are worker's, and the reducer counter's/,
+  );
+  // Nothing ran, and they still wait for their own component.
+  assert.deepEqual(harness.reduce(worker, [], take(1)).state, [{ limit: 1, asked: 2 }]);
+  harness.facts(counter, { step: 3 });
+  assert.equal(harness.reduce(counter, 4, { kind: "app.raise" }).state, 7);
+});

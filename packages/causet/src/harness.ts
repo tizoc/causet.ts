@@ -34,8 +34,8 @@ export class Harness {
   #last: Timestamp = 0;
   #nextId = 1;
   #now: Timestamp = 0;
-  /** What the next reducer is told. */
-  #facts: unknown = noFacts;
+  /** What the next reducer is told, and whose reducer that is. */
+  #facts: { readonly component: unknown; readonly value: unknown } | undefined;
   readonly #reports: BugReport[] = [];
 
   constructor(options: { readonly session?: SessionId } = {}) {
@@ -50,10 +50,11 @@ export class Harness {
   /**
    * Supplies the facts of the next reducer to run, `component`'s, as its slot
    * would compute them. Each reducer has its own: supply them again before
-   * the next. A refused Action runs no reducer and leaves them.
+   * the next. A refused Action runs no reducer and leaves them. Running
+   * another component's reducer while they wait throws.
    */
-  facts<C extends AnyComponent>(_component: C, facts: FactsOf<C>): void {
-    this.#facts = facts;
+  facts<C extends AnyComponent>(component: C, facts: FactsOf<C>): void {
+    this.#facts = { component, value: facts };
   }
 
   /** The time the next reduction would run at: `at`'s, or the last one's when the clock stood still or stepped back. */
@@ -86,12 +87,20 @@ export class Harness {
     state: StateOf<C>,
     action: ActionOf<C>,
   ): Reduction<StateOf<C>, ActionOf<C>, EffectOf<C>, OutputOf<C>> {
+    const facts = this.#facts;
+    if (facts !== undefined && facts.component !== component) {
+      const { name } = facts.component as AnyComponent;
+      throw new Error(
+        `causet: the harness's facts are ${name}'s, and the reducer ${component.name}'s`,
+      );
+    }
     const time = this.nextTime();
     const meta: Meta = { id: this.#nextId++, depth: 1, time, origin: undefined };
     this.#last = time;
     const collected: Collected = { session: this.#session, emissions: [] };
-    const ctx = new ReducerCtx(undefined, collected, 0, state, this.#facts, meta, undefined);
-    this.#facts = noFacts;
+    const told = facts === undefined ? noFacts : facts.value;
+    const ctx = new ReducerCtx(undefined, collected, 0, state, told, meta, undefined);
+    this.#facts = undefined;
     enterBugScope();
     try {
       checkSynchronous(component.reduce(ctx, action, meta), "a reducer");
