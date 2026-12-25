@@ -157,3 +157,14 @@ test("shared log fields are logged by the kinds that have them", () => {
   // @ts-expect-error: no kind has the field
   message<LinkAction>("link.action", { sharedFields: ["nowhere"] });
 });
+
+test("shared log fields of messages that are not objects", () => {
+  const text = message<string>("text", { kind: () => "text.said", sharedFields: ["length"] });
+  assert.deepEqual(text.fields("four"), [["length", "4"]]);
+  const maybe = message<{ readonly n: number } | number | null | undefined>("maybe", {
+    kind: () => "maybe.told",
+    sharedFields: ["n"],
+  });
+  assert.deepEqual(maybe.fields({ n: 1 }), [["n", "1"]]);
+  for (const none of [5, null, undefined]) assert.deepEqual(maybe.fields(none), []);
+});

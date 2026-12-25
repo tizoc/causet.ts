@@ -183,9 +183,9 @@ function describe<T>(name: string, options: MessageOptions<T>): Message<T> {
         if (specs !== undefined) return specs.map((spec) => logField(spec, value));
       }
       if (shared.length === 0) return noFields;
-      return shared
-        .filter((spec) => spec.field in (value as object))
-        .map((spec) => logField(spec, value));
+      // A message may be a string or another value that is not an object.
+      const holder = Object(value) as object;
+      return shared.filter((spec) => spec.field in holder).map((spec) => logField(spec, value));
     },
     debug(value: T): string {
       if (printer !== undefined) return printer(value);
