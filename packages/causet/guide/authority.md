@@ -89,10 +89,10 @@ export function handle(ctx: Context): void {
 <!-- snippet: port-emits-actions -->
 ```ts,compile_fail
 import type { Port } from "causet";
-import type { Charged, PaymentsAction } from "causet/guide";
+import type { Charged, PaymentsAction, PaymentsState } from "causet/guide";
 
-export function adapt(event: Charged, port: Port<PaymentsAction>): void {
-  // error: Property 'emitEffect' does not exist on type 'Port<PaymentsAction>'
+export function adapt(event: Charged, port: Port<PaymentsAction, PaymentsState>): void {
+  // error: Property 'emitEffect' does not exist on type 'Port<PaymentsAction, PaymentsState>'
   port.emitEffect({ kind: "payments.charge", request: event.request, amount: 1 });
 }
 ```

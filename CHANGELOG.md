@@ -19,6 +19,13 @@ placeholder; install tarballs from a pinned source checkout until the first rele
   virtual time and simulation across multiple nodes.
 - Structured observers, execution statistics, reporting pipelines and projections
   of ordered logs.
+- Facts: a component that sets `readsFacts` is told, for each Action, what its
+  parent's slot computes from the parent's State (`ChildBinding.facts`), and
+  reads it as `ctx.facts`. Observers are told too (`Observer.facts`).
+- `Port.toChild`: a lowerer or an Event adapter sends an Action straight to a
+  child. `Port` now names its component's State as well as its Actions.
+- Log fields worked out from the message (`{ as, get }`), and `sharedFields`, for
+  every kind that has them.
 - JavaScript packages with type declarations, runnable shop, wallet, P2P and
   projection examples, and tested guide snippets and traces shared across the
   three ports.

@@ -7,7 +7,7 @@
 // again. A collection inside it is replaced, never changed, so a copy shares
 // them.
 
-import { RequestId } from "causet";
+import { Pending, RequestId } from "causet";
 import {
   BASE_TOKEN,
   type Commitment,
@@ -237,6 +237,19 @@ export type NextScan =
   | { readonly ok: true; readonly request: MempoolRequest | undefined }
   | { readonly ok: false; readonly rpcId: RpcId };
 
+/** Which answer a send waits for, by the attempt it answers. */
+export type Answer =
+  /** The next persisted page of a collection attempt. */
+  | { readonly kind: "page"; readonly attempt: RequestId }
+  /** The proof of an attempt. */
+  | { readonly kind: "proof"; readonly attempt: RequestId };
+
+/** An answer a send waits for. */
+export interface Awaited {
+  readonly rpcId: RpcId;
+  readonly answer: Answer;
+}
+
 /** Deterministic correlation for the asynchronous wallet-send lifecycle. */
 export class WalletSendState {
   #pending: Map<RpcId, Phase>;
@@ -244,6 +257,11 @@ export class WalletSendState {
   #rpcByOwner: Map<Owner, RpcId>;
   #mempoolScanReady: Set<RpcId>;
   #lastMempoolScanRpc: RpcId | undefined;
+  /**
+   * A deadline for every page and proof out, by the deadline's own ID: armed
+   * with the request, cleared by its answer or with the work.
+   */
+  #deadlines: Pending<Awaited>;
 
   private constructor(
     pending: Map<RpcId, Phase>,
@@ -251,16 +269,25 @@ export class WalletSendState {
     rpcByOwner: Map<Owner, RpcId>,
     mempoolScanReady: Set<RpcId>,
     lastMempoolScanRpc: RpcId | undefined,
+    deadlines: Pending<Awaited>,
   ) {
     this.#pending = pending;
     this.#ownerByRpc = ownerByRpc;
     this.#rpcByOwner = rpcByOwner;
     this.#mempoolScanReady = mempoolScanReady;
     this.#lastMempoolScanRpc = lastMempoolScanRpc;
+    this.#deadlines = deadlines;
   }
 
   static empty(): WalletSendState {
-    return new WalletSendState(new Map(), new Map(), new Map(), new Set(), undefined);
+    return new WalletSendState(
+      new Map(),
+      new Map(),
+      new Map(),
+      new Set(),
+      undefined,
+      Pending.empty(),
+    );
   }
 
   /** A copy to change: collections are shared, never changed in place. */
@@ -271,6 +298,7 @@ export class WalletSendState {
       new Map(this.#rpcByOwner),
       new Set(this.#mempoolScanReady),
       this.#lastMempoolScanRpc,
+      this.#deadlines,
     );
   }
 
@@ -524,10 +552,47 @@ export class WalletSendState {
     return true;
   }
 
+  /** `rpcId` now waits for `answer`, until `deadline`. */
+  awaitAnswer(deadline: RequestId, rpcId: RpcId, answer: Answer): void {
+    this.#deadlines = this.#deadlines.add(deadline, { rpcId, answer });
+  }
+
+  /** An awaited answer came: its deadline goes, and fires stale. */
+  answered(answer: Answer): void {
+    this.#deadlines = this.#deadlines.retain(
+      (_, a) => a.answer.kind !== answer.kind || !a.answer.attempt.equals(answer.attempt),
+    );
+  }
+
+  /**
+   * A deadline fired: the send that still waits on its answer, if any.
+   * `undefined` if the answer came in time, or its attempt has ended since.
+   */
+  expired(deadline: RequestId): RpcId | undefined {
+    const taken = this.#deadlines.take(deadline);
+    if (taken === undefined) return undefined;
+    const [awaited, deadlines] = taken;
+    this.#deadlines = deadlines;
+    return this.#awaits(awaited) ? awaited.rpcId : undefined;
+  }
+
+  /** Whether the attempt that asked for this answer is still going. */
+  #awaits({ rpcId, answer }: Awaited): boolean {
+    return answer.kind === "page"
+      ? this.#collection(rpcId, answer.attempt) !== undefined
+      : this.isProving(rpcId, answer.attempt);
+  }
+
+  /** The answers waited for. */
+  awaited(): readonly Awaited[] {
+    return this.#deadlines.values();
+  }
+
   /** The RPC's work gone; whether it had any. */
   cancel(rpcId: RpcId): boolean {
     const hadPending = this.#pending.delete(rpcId);
     const hadOwner = this.#ownerByRpc.has(rpcId);
+    this.#deadlines = this.#deadlines.retain((_, a) => a.rpcId !== rpcId);
     this.#mempoolScanReady.delete(rpcId);
     this.releaseOwner(rpcId);
     return hadPending || hadOwner;
@@ -546,11 +611,17 @@ export class WalletSendState {
   /**
    * The structural invariants the lifecycle relies on: the two reservation
    * maps are each other's inverse, so an owner has at most one send; every
-   * send in progress holds its owner; and only an RPC collecting from the
-   * mempool is ready for a mempool scan. A description of the first broken,
-   * in the other ports' order.
+   * send in progress holds its owner; only an RPC collecting from the
+   * mempool is ready for a mempool scan; and every deadline is for an answer
+   * still waited for. A description of the first broken, in the other ports'
+   * order.
    */
   invariants(): string | undefined {
+    const leaked = this.awaited().find((a) => !this.#awaits(a));
+    if (leaked !== undefined) {
+      const { kind, attempt } = leaked.answer;
+      return `a deadline outlived its answer: ${showRpc(leaked.rpcId)}'s ${kind} of ${attempt.toString()}`;
+    }
     for (const [rpcId, owner] of sortedEntries(this.#ownerByRpc)) {
       const reserved = this.#rpcByOwner.get(owner);
       if (reserved !== rpcId) {
@@ -607,6 +678,11 @@ export class WalletSendState {
       rpcByOwner: [...this.#rpcByOwner],
       mempoolScanReady: [...this.#mempoolScanReady],
       lastMempoolScanRpc: this.#lastMempoolScanRpc ?? null,
+      deadlines: this.#deadlines.entries().map(([deadline, { rpcId, answer }]) => ({
+        deadline: requestId(deadline),
+        rpcId,
+        answer: { kind: answer.kind, attempt: requestId(answer.attempt) },
+      })),
     };
   }
 
@@ -643,12 +719,21 @@ export class WalletSendState {
         });
       }
     }
+    let deadlines = Pending.empty<Awaited>();
+    for (const { deadline, rpcId, answer } of data.deadlines) {
+      const attempt = requestId(answer.attempt);
+      deadlines = deadlines.add(requestId(deadline), {
+        rpcId,
+        answer: { kind: answer.kind, attempt },
+      });
+    }
     return new WalletSendState(
       pending,
       new Map(data.ownerByRpc),
       new Map(data.rpcByOwner),
       new Set(data.mempoolScanReady),
       data.lastMempoolScanRpc ?? undefined,
+      deadlines,
     );
   }
 }

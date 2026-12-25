@@ -26,6 +26,13 @@ export type Boundary =
 export type Phase =
   /** An enabling check or a guard. */
   | { readonly kind: "admission" }
+  /**
+   * A slot computing its child's facts (`ComputeFacts`), as the child's
+   * execution begins. For an inline call it is part of the parent's reducer,
+   * as its guards are: a fault there is the reducer's, and only a bug report
+   * names this phase.
+   */
+  | { readonly kind: "facts" }
   /** A reducer, a child it called inline, or a lowerer. */
   | { readonly kind: "reducer" }
   /** An Effect handler. */
@@ -44,6 +51,7 @@ export type Phase =
 /** The phases with no data, shared so that naming one allocates nothing. */
 export const Phases = Object.freeze({
   admission: Object.freeze({ kind: "admission" }) as Phase,
+  facts: Object.freeze({ kind: "facts" }) as Phase,
   reducer: Object.freeze({ kind: "reducer" }) as Phase,
   handler: Object.freeze({ kind: "handler" }) as Phase,
   adapter: Object.freeze({ kind: "adapter" }) as Phase,
@@ -158,6 +166,16 @@ export interface InlineCall {
   readonly rootGuardSkipped: boolean;
 }
 
+/** The facts a slot computed for its child's reducer, which runs next. */
+export interface FactsInfo {
+  /** The child's mount. */
+  readonly path: string;
+  readonly instance: InstanceId;
+  /** The execution they are for: the child's own, or its parent's when it is called inline. */
+  readonly at: ExecutionId;
+  readonly facts: unknown;
+}
+
 /** What observers learn about a fault. */
 export interface FaultInfo {
   readonly phase: Phase;
@@ -227,6 +245,11 @@ export interface Observer {
   actionRefused?(refusal: Refusal, payload: Payload): void;
   /** A child's Action admitted inline, just before its reducer runs within its parent's execution. */
   inlineAction?(call: InlineCall, payload: Payload): void;
+  /**
+   * A component that reads facts was given these: after its `actionStart` or
+   * `inlineAction`, before its reducer. A throw here is that boundary's.
+   */
+  facts?(info: FactsInfo): void;
   fault?(info: FaultInfo): void;
   /** Both lanes' depths at the start of each drain. */
   bus?(depths: BusDepths): void;

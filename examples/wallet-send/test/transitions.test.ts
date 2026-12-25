@@ -39,10 +39,10 @@ import {
 } from "./common.ts";
 
 const start = (f: Fixture, rpc: RpcId) =>
-  f.node.dispatch(f.mount, { kind: "node.start", rpcId: rpc });
+  f.node.dispatch(f.wallet, { kind: "wallet_send.start", rpcId: rpc });
 
 const persisted = (f: Fixture, request: CollectRequest, result: PageResult) =>
-  f.node.dispatch(f.mount, { kind: "node.persisted_page", request, result });
+  f.node.dispatch(f.wallet, { kind: "wallet_send.persisted_page", request, result });
 
 function lastProve(f: Fixture): ProveRequest | undefined {
   const last = f.rec.asked.at(-1);
@@ -239,12 +239,12 @@ test("late prepared result clears correlation without dispatching children", () 
 
   const tx: SubmittedTx = { hash: 1, inputs: [], outputs: [] };
   const proved = {
-    kind: "node.proved",
+    kind: "wallet_send.proved",
     requestId: request.requestId,
     rpcId,
     result: { ok: true, tx },
   } as const;
-  assert.equal(f.node.dispatch(f.mount, proved), "executed");
+  assert.equal(f.node.dispatch(f.wallet, proved), "executed");
   assert.ok(!f.node.state.walletSend.hasWork(rpcId));
   // The mempool is a value: unchanged, it is the same one.
   assert.equal(f.node.state.mempool, mempool);
@@ -280,12 +280,12 @@ test("start stage rejection forgets wallet spend hydration", () => {
   assert.ok(f.node.state.walletSend.isProving(rpcId, request.requestId));
 
   const rejection = {
-    kind: "node.proved",
+    kind: "wallet_send.proved",
     requestId: request.requestId,
     rpcId,
     result: { ok: false, error: "prover queue unavailable" },
   } as const;
-  assert.equal(f.node.dispatch(f.mount, rejection), "executed");
+  assert.equal(f.node.dispatch(f.wallet, rejection), "executed");
   assert.ok(f.node.state.ledger.forgotten(rpcId));
   assert.ok(!f.node.state.walletSend.hasWork(rpcId));
   assert.ok(!f.node.state.rpc.has(rpcId));

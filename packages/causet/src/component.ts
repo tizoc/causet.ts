@@ -81,9 +81,17 @@ export type DispatchOutcome = "executed" | "disabled" | "faulted";
  * use after the reducer returned, throws, which faults the Store.
  */
 // biome-ignore lint/correctness/noUnusedVariables: Svc names the component's Service.
-export interface Ctx<S, Svc, A, E, O> {
+export interface Ctx<S, Svc, A, E, O, F = undefined> {
   /** This execution's metadata. */
   readonly meta: Meta;
+  /**
+   * What the parent's slot computed for this Action (`ChildBinding.facts`),
+   * for a component that reads facts. Reading it throws, which faults the
+   * Store, when nothing supplied it. In a Store, `freeze` rules that out for
+   * a component that declares it (`readsFacts`); under a `Harness`, the test
+   * supplies it (`Harness.facts`).
+   */
+  readonly facts: F;
   /** The component's State: the one it started with, or the last one set. */
   readonly state: S;
   /**
@@ -105,10 +113,11 @@ export interface Ctx<S, Svc, A, E, O> {
    * The child's checks run first, in a Store's order: its State is there,
    * its root guard (only when this is the root's context, the one that
    * holds the whole State; see `Registry.admit`), the slot guard, its own
-   * `isEnabled`. An exception thrown in them, or in the child's reducer,
-   * propagates through this call to the caller like any exception in this
-   * reducer; uncaught, it faults the Store. A check that returns a promise
-   * throws here too.
+   * `isEnabled`. Then the slot computes the child's facts, if it reads any,
+   * from this component's State as changed so far. An exception thrown in any
+   * of these, or in the child's reducer, propagates through this call to the caller like any exception in this
+   * reducer; uncaught, it faults the Store. A check or a facts function that
+   * returns a promise throws here too.
    */
   reduceChild<C extends AnyComponent>(slot: Child<S, C>, action: ActionOf<C>): Outcome;
   /** Queues an Action for this component, admitted when its turn comes. From here on the State is read-only. */
@@ -149,10 +158,22 @@ export interface EffectCtx<S, Svc, A, E, O> {
   reply<Ev>(message: Message<Ev>): Reply<Ev>;
 }
 
-/** What a lowerer or an Event adapter emits Actions of type `A` through. */
-export interface Port<A> {
+/**
+ * What a lowerer or an Event adapter emits Actions through: those of its
+ * component, whose Actions are `A` and whose State is `S`, and those of the
+ * component's children.
+ */
+export interface Port<A, S> {
   /** Queues an Action for the port's component. */
   emitAction(action: A): void;
+  /**
+   * Queues an Action for the child at `slot`, without one of the port's own
+   * component to forward it: for an Output or Event that another child acts
+   * on and this component has nothing to decide or record about. The child's
+   * guards and `isEnabled` check it as its turn comes, as they check any
+   * queued Action; its origin is the Output or Event.
+   */
+  toChild<C extends AnyComponent>(slot: Child<S, C>, action: ActionOf<C>): void;
 }
 
 /** What a component's `register` declares its children and the Events it adapts through. */
@@ -161,27 +182,81 @@ export interface Registrar<S, Svc, A, E, O> {
   /**
    * Declares the child at `slot`: its State projected by `lens`, its Service
    * by `service` (needed when it, or a child below it, has Effects); a
-   * `guard` on every route into it, reading this component's State; and
-   * the lowerer for its Outputs, required when it has any.
+   * `guard` on every route into it, reading this component's State; the
+   * `facts` it reads, required when it reads any; and the lowerer for its
+   * Outputs, required when it has any.
    */
   child<C extends AnyComponent>(slot: Child<S, C>, binding: ChildBinding<S, Svc, A, C>): void;
   /** Declares that this component adapts Events of the type `message` describes into its Actions. */
-  event<Ev>(message: Message<Ev>, adapt: (event: Ev, port: Port<A>) => void): void;
+  event<Ev>(message: Message<Ev>, adapt: (event: Ev, port: Port<A, S>) => void): void;
 }
 
-/** How a parent binds a child slot. */
-export interface ChildBinding<S, Svc, A, C extends AnyComponent> {
+/** How a parent binds a child slot: a component that reads facts needs `facts`, and no other takes them. */
+export type ChildBinding<S, Svc, A, C extends AnyComponent> = SlotBinding<S, Svc, A, C> &
+  ([FactsOf<C>] extends [undefined]
+    ? { readonly facts?: undefined }
+    : { readonly facts: ComputeFacts<S, C> });
+
+/**
+ * Computes a child's facts from its parent's State, for each Action admitted
+ * to the child, just before its reducer runs; for an inline call
+ * (`Ctx.reduceChild`), from the parent's State as its reducer has changed it
+ * so far. Pure, like a guard.
+ *
+ * A component sees only its own State. What else a transition depends on (a
+ * sibling's State, the chain's tip) its parent can read, so the slot tells
+ * it. That holds on every route, the component's own queued Actions and its
+ * Events' included, so facts are never stale, as a copy carried in a queued
+ * Action can be.
+ *
+ * **Facts are inputs, not answers.** They are computed before the reducer
+ * changes anything, so whatever the slot works out from this component's own
+ * State is out of date once the reducer changes that State. Give the
+ * sibling's side of the question (the tip, a flag, a count) and let the
+ * reducer combine it with its State when it is ready to; no other component
+ * can change until the reducer ends, so the sibling's side stays true:
+ *
+ * ```ts
+ * const worker = component<WorkerState, undefined, { readonly limit: number }>()({
+ *   name: "worker",
+ *   actions: workerAction,
+ *   readsFacts: true,
+ *   reduce(ctx, { job }) {
+ *     const running = ctx.state.running.filter((j) => j !== job);
+ *     ctx.set({ running, idle: running.length < ctx.facts.limit });
+ *   },
+ * });
+ *
+ * // In the parent's `register`. Not "may another start?": that depends on
+ * // what the reducer is about to change.
+ * r.child(workerSlot, { lens: field("worker"), facts: (app) => ({ limit: app.limit }) });
+ * ```
+ *
+ * **Facts are computed for every admitted Action**, so keep them cheap:
+ * flags, counts, hashes, a part of the State as it is. When only some
+ * Actions need more, match on the Action. A look-up that is large, or that
+ * needs what the reducer has just worked out, belongs to the component that
+ * holds the data: send it an Output.
+ */
+export type ComputeFacts<S, C extends AnyComponent> = (
+  state: S,
+  action: ActionOf<C>,
+  now: Timestamp,
+) => FactsOf<C>;
+
+/** What every slot's binding has. */
+export interface SlotBinding<S, Svc, A, C extends AnyComponent> {
   readonly lens: Lens<S, StateOf<C>> | OptionalLens<S, StateOf<C>>;
   readonly service?: (service: Svc) => ServiceOf<C>;
   readonly guard?: (state: S, action: ActionOf<C>, now: Timestamp) => boolean;
-  readonly onOutput?: (output: OutputOf<C>, port: Port<A>, slot: Child<S, C>) => void;
+  readonly onOutput?: (output: OutputOf<C>, port: Port<A, S>, slot: Child<S, C>) => void;
 }
 
 // ---------------------------------------------------------------------------
 // Components
 
 /** What a component is made from. */
-export interface ComponentDef<S, Svc, A, E, O> {
+export interface ComponentDef<S, Svc, A, E, O, F = undefined> {
   /** Its name, for messages about it. */
   readonly name: string;
   /** Its Actions' descriptor. */
@@ -190,40 +265,60 @@ export interface ComponentDef<S, Svc, A, E, O> {
   readonly effects?: Message<E>;
   /** Its Outputs' descriptor; `never` when it has none. */
   readonly outputs?: Message<O>;
+  /**
+   * Whether its reducer reads facts (`Ctx.facts`), which its slot computes:
+   * required, and `true`, when `F` is named. The type alone would not tell
+   * `freeze`, which reports a slot and a component that disagree.
+   */
+  readonly readsFacts?: boolean;
   /** Its own admission check, against the State and time of the moment; admits by default. */
   readonly isEnabled?: (state: S, action: A, now: Timestamp) => boolean;
   /** Runs for each admitted Action. */
-  readonly reduce: (ctx: Ctx<S, Svc, A, E, O>, action: A, meta: Meta) => void;
+  readonly reduce: (ctx: Ctx<S, Svc, A, E, O, F>, action: A, meta: Meta) => void;
   /** Runs its Effects. */
   readonly handle?: (ctx: EffectCtx<S, Svc, A, E, O>, effect: E, meta: Meta) => void;
   /** Declares its children and the Events it adapts. */
   readonly register?: (r: Registrar<S, Svc, A, E, O>) => void;
 }
 
+/** What a component's definition says about facts, by whether it names any. */
+export type ReadsFacts<F> = [F] extends [undefined]
+  ? { readonly readsFacts?: false }
+  : { readonly readsFacts: true };
+
 /**
  * A component with State `S`, Service `Svc`, Actions `A`, Effects `E` and
- * Outputs `O`: a reusable state machine, mounted wherever a parent declares
+ * Outputs `O`, which reads the facts `F`, if any: a reusable state machine, mounted wherever a parent declares
  * a slot for it. Its functions are declared as methods, so that a component
  * of any types is also an `AnyComponent`, as the kernel keeps them.
  */
-export interface Component<S, Svc, A, E, O> {
+export interface Component<S, Svc, A, E, O, F = undefined> {
   readonly name: string;
   readonly actions: Message<A>;
   readonly effects: Message<E>;
   readonly outputs: Message<O>;
+  /** Whether its reducer reads facts, which its slot must then compute. */
+  readonly readsFacts: boolean;
   isEnabled?(state: S, action: A, now: Timestamp): boolean;
-  reduce(ctx: Ctx<S, Svc, A, E, O>, action: A, meta: Meta): void;
+  reduce(ctx: Ctx<S, Svc, A, E, O, F>, action: A, meta: Meta): void;
   handle?(ctx: EffectCtx<S, Svc, A, E, O>, effect: E, meta: Meta): void;
   register?(r: Registrar<S, Svc, A, E, O>): void;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: the kernel keeps components of every type together.
-export type AnyComponent = Component<any, any, any, any, any>;
+export type AnyComponent = Component<any, any, any, any, any, any>;
 
-// A component's five types, read off it.
+// A component's six types, read off it.
 type TypesOf<C> =
-  C extends Component<infer S, infer Svc, infer A, infer E, infer O>
-    ? { readonly s: S; readonly svc: Svc; readonly a: A; readonly e: E; readonly o: O }
+  C extends Component<infer S, infer Svc, infer A, infer E, infer O, infer F>
+    ? {
+        readonly s: S;
+        readonly svc: Svc;
+        readonly a: A;
+        readonly e: E;
+        readonly o: O;
+        readonly f: F;
+      }
     : never;
 /** A component's State type. */
 export type StateOf<C> = TypesOf<C>["s"];
@@ -235,6 +330,8 @@ export type ActionOf<C> = TypesOf<C>["a"];
 export type EffectOf<C> = TypesOf<C>["e"];
 /** A component's Output type. */
 export type OutputOf<C> = TypesOf<C>["o"];
+/** The type of the facts a component reads; `undefined` when it reads none. */
+export type FactsOf<C> = TypesOf<C>["f"];
 
 /**
  * A component. TypeScript cannot infer a State or a Service from the
@@ -253,15 +350,20 @@ export type OutputOf<C> = TypesOf<C>["o"];
  *
  * A component with no Effects leaves `effects` and `handle` out; its
  * Service still names what its children's Service projections read from.
+ *
+ * One whose reducer needs to know something of the rest of the application
+ * names those facts third and sets `readsFacts`; the slot that holds it
+ * computes them (`ComputeFacts`).
  */
-export function component<S, Svc = undefined>(): <A, E = never, O = never>(
-  def: ComponentDef<S, Svc, A, E, O>,
-) => Component<S, Svc, A, E, O> {
+export function component<S, Svc = undefined, F = undefined>(): <A, E = never, O = never>(
+  def: ComponentDef<S, Svc, A, E, O, F> & ReadsFacts<F>,
+) => Component<S, Svc, A, E, O, F> {
   return (def) => ({
     name: def.name,
     actions: def.actions,
     effects: def.effects ?? (neverMessage as Message<never>),
     outputs: def.outputs ?? (neverMessage as Message<never>),
+    readsFacts: def.readsFacts ?? false,
     reduce: def.reduce,
     ...(def.isEnabled === undefined ? {} : { isEnabled: def.isEnabled }),
     ...(def.handle === undefined ? {} : { handle: def.handle }),

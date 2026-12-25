@@ -23,7 +23,6 @@ import {
   type NodeServices,
   type NodeState,
   node,
-  nodeAction,
   nodeInvariants,
   nodeState,
   type OwnedUtxosChunk,
@@ -44,7 +43,10 @@ import {
   type Stored,
   type Utxo,
   type VerifyDone,
+  WALLET_SEND,
   type WireAnswer,
+  type walletSend,
+  walletSendAction,
 } from "../src/index.ts";
 
 /** What the Services were asked, in order. */
@@ -134,8 +136,8 @@ class Scans implements Observer {
   }
 
   actionStart(_: unknown, payload: Payload): void {
-    const action = payloadAs(payload, nodeAction);
-    if (action?.kind === "node.scan_mempool") this.#record.scans.push(action.request.rpcId);
+    const action = payloadAs(payload, walletSendAction);
+    if (action?.kind === "wallet_send.scan_mempool") this.#record.scans.push(action.request.rpcId);
   }
 }
 
@@ -144,6 +146,7 @@ export type WalletNode = Harness<NodeState, NodeServices>;
 export interface Fixture {
   readonly node: WalletNode;
   readonly mount: Mount<typeof node>;
+  readonly wallet: Mount<typeof walletSend>;
   readonly ledger: Mount<typeof partialLedgerSync>;
   readonly peers: Mount<typeof peers>;
   readonly rec: Record;
@@ -189,6 +192,7 @@ export function fixture(state: NodeState): Fixture {
   return {
     node: harness,
     mount: harness.mount(root),
+    wallet: harness.mount(root.child(WALLET_SEND)),
     ledger: harness.mount(root.child(LEDGER)),
     peers: harness.mount(root.child(PEERS)),
     rec,
@@ -263,10 +267,10 @@ export function connect(f: Fixture, peer: PeerId, root: Root): void {
 
 /** Starts the send and lets its collection find nothing stored, so it asks for hydration. */
 export function reachHydration(f: Fixture): void {
-  f.node.dispatch(f.mount, { kind: "node.start", rpcId });
+  f.node.dispatch(f.wallet, { kind: "wallet_send.start", rpcId });
   const req = (f.rec.collects.at(-1) as Held<CollectRequest, Collected>).request;
-  f.node.dispatch(f.mount, {
-    kind: "node.persisted_page",
+  f.node.dispatch(f.wallet, {
+    kind: "wallet_send.persisted_page",
     request: req,
     result: page(req, [], 0, 0, true),
   });

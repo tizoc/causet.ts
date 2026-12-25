@@ -44,11 +44,22 @@ export type VariantOf<T, K> = Extract<T, { readonly kind: K }>;
  * Rust port names it (`targetCelsius` as `target_celsius`), or
  * `{ field, as, display }` to record it under another name or by its
  * display form (a string unquoted, anything else by `String(value)`)
- * instead of its `Debug` form.
+ * instead of its `Debug` form. `{ as, get, display }` records what `get`
+ * works out from the message, `{ as: "count", get: (m) => m.items.length }`:
+ * it needs a name, and `get` runs only when an observer reads the fields.
  */
 export type FieldSpec<V> =
   | (keyof V & string)
-  | { readonly field: keyof V & string; readonly as?: string; readonly display?: boolean };
+  | { readonly field: keyof V & string; readonly as?: string; readonly display?: boolean }
+  | {
+      readonly as: string;
+      readonly get: (message: V) => unknown;
+      readonly display?: boolean;
+      readonly field?: undefined;
+    };
+
+/** The names of the fields that any variant of `T` has. */
+export type FieldNameOf<T> = T extends unknown ? keyof T & string : never;
 
 /** A variant that holds a message of another type, whose kind, level and fields it takes. */
 export interface Nested {
@@ -64,8 +75,13 @@ export interface MessageOptions<T> {
   readonly level?: Level;
   /** The level of each kind, which wins over `level`. */
   readonly levels?: { readonly [K in KindOf<T>]?: Level };
-  /** The fields logging records for each kind; none unless given. */
+  /** The fields logging records for each kind; those of `sharedFields` it has unless given, so `[]` for none. */
   readonly fields?: { readonly [K in KindOf<T>]?: ReadonlyArray<FieldSpec<VariantOf<T, K>>> };
+  /** The fields logging records for every kind that has them and lists none of its own in `fields`. */
+  readonly sharedFields?: ReadonlyArray<
+    | FieldNameOf<T>
+    | { readonly field: FieldNameOf<T>; readonly as?: string; readonly display?: boolean }
+  >;
   /** The variants that hold a message of another type, by their tag. */
   readonly nested?: { readonly [K in KindOf<T>]?: Nested };
   /**
@@ -82,9 +98,35 @@ export interface MessageOptions<T> {
 }
 
 interface CompiledField {
+  /** The field it reads, unless `get` works its value out. */
   readonly field: string;
+  readonly get: ((message: unknown) => unknown) | undefined;
   readonly name: string;
   readonly display: boolean;
+}
+
+type AnyFieldSpec = FieldSpec<Record<string, unknown>>;
+
+function compileField(spec: AnyFieldSpec): CompiledField {
+  if (typeof spec === "string") {
+    return { field: spec, get: undefined, name: fieldName(spec), display: false };
+  }
+  const display = spec.display ?? false;
+  if (spec.field === undefined) {
+    return {
+      field: "",
+      get: spec.get as (message: unknown) => unknown,
+      name: spec.as,
+      display,
+    };
+  }
+  return { field: spec.field, get: undefined, name: spec.as ?? fieldName(spec.field), display };
+}
+
+function logField(spec: CompiledField, value: unknown): LogField {
+  const v =
+    spec.get === undefined ? (value as Record<string, unknown>)[spec.field] : spec.get(value);
+  return [spec.name, spec.display ? (typeof v === "string" ? v : String(v)) : debugValue(v)];
 }
 
 const noFields: readonly LogField[] = Object.freeze([]);
@@ -96,19 +138,9 @@ function describe<T>(name: string, options: MessageOptions<T>): Message<T> {
   const levels = new Map(Object.entries(options.levels ?? {}) as Array<[string, Level]>);
   const fieldSpecs = new Map<string, readonly CompiledField[]>();
   for (const [kind, specs] of Object.entries(options.fields ?? {})) {
-    fieldSpecs.set(
-      kind,
-      (specs as ReadonlyArray<FieldSpec<Record<string, unknown>>>).map((spec) =>
-        typeof spec === "string"
-          ? { field: spec, name: fieldName(spec), display: false }
-          : {
-              field: spec.field,
-              name: spec.as ?? fieldName(spec.field),
-              display: spec.display ?? false,
-            },
-      ),
-    );
+    fieldSpecs.set(kind, (specs as readonly AnyFieldSpec[]).map(compileField));
   }
+  const shared = ((options.sharedFields ?? []) as readonly AnyFieldSpec[]).map(compileField);
   const nested = new Map(Object.entries(options.nested ?? {}) as Array<[string, Nested]>);
   const byHand = options.kind;
   const printer = options.debug;
@@ -146,13 +178,14 @@ function describe<T>(name: string, options: MessageOptions<T>): Message<T> {
     fields(value: T): readonly LogField[] {
       const i = inner(value);
       if (i !== undefined) return i.nested.message.fields(i.value);
-      if (fieldSpecs.size === 0) return noFields;
-      const specs = fieldSpecs.get(kind(value));
-      if (specs === undefined) return noFields;
-      return specs.map((spec): LogField => {
-        const v = (value as Record<string, unknown>)[spec.field];
-        return [spec.name, spec.display ? (typeof v === "string" ? v : String(v)) : debugValue(v)];
-      });
+      if (fieldSpecs.size !== 0) {
+        const specs = fieldSpecs.get(kind(value));
+        if (specs !== undefined) return specs.map((spec) => logField(spec, value));
+      }
+      if (shared.length === 0) return noFields;
+      return shared
+        .filter((spec) => spec.field in (value as object))
+        .map((spec) => logField(spec, value));
     },
     debug(value: T): string {
       if (printer !== undefined) return printer(value);

@@ -52,6 +52,7 @@ import {
   sameProbeRequest,
   sameUtxo,
   type Utxo,
+  WALLET_SEND,
   WalletSendState,
 } from "../src/index.ts";
 import { MS, Sim } from "./sim.ts";
@@ -238,6 +239,7 @@ export function generated(rng: Rng, lossy: boolean): ReadonlyMap<RpcId, readonly
     .publish(group, lightView);
   const root = rootPath(node);
   const mount = light.mount(root);
+  const walletMount = light.mount(root.child(WALLET_SEND));
   const ledgerMount = light.mount(root.child(LEDGER));
   sim.lightAt(light.sink, light.mount(root.child(PEERS)));
 
@@ -361,7 +363,7 @@ export function generated(rng: Rng, lossy: boolean): ReadonlyMap<RpcId, readonly
         const open = openRpcs();
         if (open.length > 0) {
           const rpcId = open[rng.below(open.length)] as RpcId;
-          light.dispatch(mount, { kind: "node.start", rpcId });
+          light.dispatch(walletMount, { kind: "wallet_send.start", rpcId });
         }
         break;
       }
@@ -389,7 +391,7 @@ export function generated(rng: Rng, lossy: boolean): ReadonlyMap<RpcId, readonly
           const query = light.state.ledger.hydrationQuery(target);
           if (query !== undefined) sim.abandoned.add(requestKey(query));
           light.dispatch(mount, { kind: "node.cancel", rpcId: target });
-          light.dispatch(mount, { kind: "node.start", rpcId: target });
+          light.dispatch(walletMount, { kind: "wallet_send.start", rpcId: target });
         }
         break;
       }
@@ -477,6 +479,8 @@ export function generated(rng: Rng, lossy: boolean): ReadonlyMap<RpcId, readonly
   if (state.ledger.hydrations.size > 0)
     assert.fail(`hydrations left: ${state.ledger.hydrations.size}`);
   if (state.peers.outstanding.size > 0) assert.fail("requests left out");
+  if (!state.deadlines.isEmpty()) assert.fail("hydration deadlines left");
+  if (state.walletSend.awaited().length > 0) assert.fail("deadlines left");
   // No two queued transactions spend the same input.
   const spent = new Set<Commitment>();
   for (const responses of sim.responses.values()) {

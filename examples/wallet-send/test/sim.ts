@@ -442,7 +442,7 @@ export class Sim implements World {
     const take = Math.min(request.maxScanPositions, request.maxMatches, owned.length - start);
     const nextIndex = start + take;
     const event: Collected = {
-      kind: "node.collected",
+      kind: "wallet_send.collected",
       request,
       result: {
         ok: true,
@@ -479,7 +479,7 @@ export class Sim implements World {
       result = { ok: true, tx };
     }
     const event: Proved = {
-      kind: "node.proved",
+      kind: "wallet_send.proved",
       requestId: request.requestId,
       rpcId: request.rpcId,
       result,

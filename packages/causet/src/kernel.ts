@@ -46,6 +46,7 @@ import {
   type Boundary,
   type BugReport,
   type Execution,
+  type FactsInfo,
   type FaultInfo,
   type InlineCall,
   type Observer,
@@ -78,6 +79,7 @@ export class Listeners {
   readonly eventSettled: readonly Observer[];
   readonly actionRefused: readonly Observer[];
   readonly inlineAction: readonly Observer[];
+  readonly facts: readonly Observer[];
   readonly fault: readonly Observer[];
   readonly bus: readonly Observer[];
   readonly bug: readonly Observer[];
@@ -96,6 +98,7 @@ export class Listeners {
     this.eventSettled = having("eventSettled");
     this.actionRefused = having("actionRefused");
     this.inlineAction = having("inlineAction");
+    this.facts = having("facts");
     this.fault = having("fault");
     this.bus = having("bus");
     this.bug = having("bug");
@@ -119,6 +122,9 @@ const refusedByRootGuard = new Refused("root-guard");
 const refusedByGuard = new Refused("guard");
 const refusedByComponent = new Refused("component");
 const refusedAsAbsent = new Refused("absent");
+
+// The facts of a component that was given none: apart from every value.
+export const noFacts: unique symbol = Symbol("causet.noFacts");
 
 export const fromRoot: SentFrom = Object.freeze({ kind: "root" });
 
@@ -430,6 +436,27 @@ export class Core {
     this.endObservers(at, "refused", target);
   }
 
+  // The facts the slot of `target` computes for the Action starting, at its
+  // execution's time, placed at the parent; the observers are told.
+  #facts(def: MountDef, target: number, value: unknown, meta: Meta): unknown {
+    if (def.facts === undefined) return noFacts;
+    this.pushOpen(meta.id, Phases.facts, def.parent);
+    const facts = def.facts(this.stateGet(def.parent), value, meta.time);
+    checkSynchronous(facts, "a facts function");
+    this.popOpen();
+    this.flushBugs(Phases.facts, meta.id, def.parent);
+    const os = this.listen.facts;
+    if (os.length !== 0) {
+      this.setSpecial(meta.id, observerPhase("start"), target);
+      const info: FactsInfo = { path: def.path, instance: def.instance, at: meta.id, facts };
+      for (let i = 0; i < os.length; i++) {
+        checkSynchronous((os[i] as Observer).facts?.(info), "an observer");
+      }
+      this.endObservers(meta.id, "start", target);
+    }
+    return facts;
+  }
+
   runAction(
     target: number,
     st: unknown,
@@ -452,8 +479,9 @@ export class Core {
       }
       this.endObservers(meta.id, "start", target);
     }
+    const facts = this.#facts(def, target, value, meta);
     const start = this.fLength;
-    const ctx = new ReducerCtx(this, undefined, target, st, meta, undefined);
+    const ctx = new ReducerCtx(this, undefined, target, st, facts, meta, undefined);
     this.pushOpen(meta.id, Phases.reducer, target);
     try {
       checkSynchronous(comp.reduce(ctx, value, meta), "a reducer");
@@ -716,6 +744,23 @@ export class Core {
     }
   }
 
+  // Tells the observers of the facts of a child called inline, as `tellInline`
+  // does of the call.
+  tellFactsInline(at: ExecutionId, mount: number, facts: unknown): void {
+    const def = this.mount(mount);
+    try {
+      const info: FactsInfo = { path: def.path, instance: def.instance, at, facts };
+      const os = this.listen.facts;
+      for (let i = 0; i < os.length; i++) {
+        checkSynchronous((os[i] as Observer).facts?.(info), "an observer");
+      }
+    } catch (e) {
+      throw e instanceof ObserverPanic ? e : new ObserverPanic(at, "inline", mount, e);
+    } finally {
+      tagBugs(observerPhase("inline"), mount);
+    }
+  }
+
   tellRefusedInline(
     at: ExecutionId,
     mount: number,
@@ -842,13 +887,14 @@ export interface Collected {
   readonly emissions: Emission<unknown, unknown, unknown>[];
 }
 
-export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unknown> {
+export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unknown, unknown> {
   readonly meta: Meta;
   current: unknown;
   #phase = mutating;
   readonly #core: Core | undefined;
   readonly #harness: Collected | undefined;
   readonly #mount: number;
+  readonly #facts: unknown;
   // The execution's counters, which the children it calls inline share:
   // they live on the context of the execution's own reducer.
   readonly #root: ReducerCtx;
@@ -860,6 +906,7 @@ export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unkno
     harness: Collected | undefined,
     mount: number,
     state: unknown,
+    facts: unknown,
     meta: Meta,
     root: ReducerCtx | undefined,
   ) {
@@ -867,6 +914,7 @@ export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unkno
     this.#harness = harness;
     this.#mount = mount;
     this.current = state;
+    this.#facts = facts;
     this.meta = meta;
     this.#root = root ?? this;
   }
@@ -895,6 +943,16 @@ export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unkno
   get state(): unknown {
     this.#live("state");
     return this.current;
+  }
+
+  get facts(): unknown {
+    this.#live("facts");
+    if (this.#facts === noFacts) {
+      throw new Error(
+        "causet: no facts to read: never supplied (`readsFacts` and the slot's `facts`, or `Harness.facts`)",
+      );
+    }
+    return this.#facts;
   }
 
   set(state: unknown): void {
@@ -986,7 +1044,18 @@ export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unkno
     if (core.listen.inlineAction.length !== 0) {
       core.tellInline(at, child, action, now, rootGuard !== undefined && this.#mount !== 0);
     }
-    const cctx = new ReducerCtx(core, undefined, child, cs, this.meta, this.#root);
+    let facts: unknown = noFacts;
+    if (def.facts !== undefined) {
+      try {
+        // From this component's State as changed so far.
+        facts = def.facts(this.current, action, now);
+        checkSynchronous(facts, "a facts function");
+      } finally {
+        tagBugs(Phases.facts, this.#mount);
+      }
+      if (core.listen.facts.length !== 0) core.tellFactsInline(at, child, facts);
+    }
+    const cctx = new ReducerCtx(core, undefined, child, cs, facts, this.meta, this.#root);
     try {
       checkSynchronous(cc.reduce(cctx, action, this.meta), "a reducer");
     } finally {
@@ -1065,7 +1134,7 @@ export class ReducerCtx implements Ctx<unknown, unknown, unknown, unknown, unkno
 
 // An Action-only port, given to an Output lowerer (scoped to the parent) or
 // an Event adapter (scoped to its own mount).
-class ActionPort implements Port<unknown> {
+class ActionPort implements Port<unknown, unknown> {
   live = true;
   readonly #core: Core;
   readonly #target: number;
@@ -1091,23 +1160,28 @@ class ActionPort implements Port<unknown> {
     this.#emission = emission;
   }
 
-  emitAction(action: unknown): void {
+  #live(): void {
     if (!this.live) throw new Error("causet: a port used after its lowerer or adapter returned");
+  }
+
+  emitAction(action: unknown): void {
+    this.#live();
+    this.#push(this.#target, action);
+  }
+
+  toChild<C extends AnyComponent>(slot: Child<unknown, C>, action: ActionOf<C>): void {
+    this.#live();
+    this.#push(this.#core.resolveSlot(this.#target, slot), action);
+  }
+
+  #push(target: number, action: unknown): void {
     const n = this.#next++;
     // A lowered Action keeps its Output's ordinal and counts its own; an
     // adapted one takes the next ordinal of its Event's execution.
     if (this.#lowering) {
-      this.#core.push(
-        actionItem,
-        this.#target,
-        action,
-        this.#causal,
-        this.#component,
-        this.#emission,
-        n,
-      );
+      this.#core.push(actionItem, target, action, this.#causal, this.#component, this.#emission, n);
     } else {
-      this.#core.push(actionItem, this.#target, action, this.#causal, this.#component, n, 0);
+      this.#core.push(actionItem, target, action, this.#causal, this.#component, n, 0);
     }
   }
 }

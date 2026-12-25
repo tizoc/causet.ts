@@ -50,7 +50,7 @@ function eraseLens(l: Lens<unknown, unknown> | OptionalLens<unknown, unknown>): 
   return { get: (p) => l.get(p), set: (p, c) => l.set(p, c) };
 }
 
-type Adapter = (event: unknown, port: Port<unknown>) => void;
+type Adapter = (event: unknown, port: Port<unknown, unknown>) => void;
 
 /** A root guard, erased: the whole State, the mount's own, its Action and the time. */
 type RootGuard = (root: unknown, own: unknown, action: unknown, now: Timestamp) => boolean;
@@ -71,7 +71,9 @@ export interface MountDef {
   readonly guard: ((parent: unknown, action: unknown, now: Timestamp) => boolean) | undefined;
   /** The application's guard on this mount, reading the whole State (`Registry.admit`). */
   readonly rootGuard: RootGuard | undefined;
-  readonly lower: ((output: unknown, port: Port<unknown>) => void) | undefined;
+  /** Computes the facts of the component, when it reads any, from the parent's State. */
+  readonly facts: ((parent: unknown, action: unknown, now: Timestamp) => unknown) | undefined;
+  readonly lower: ((output: unknown, port: Port<unknown, unknown>) => void) | undefined;
   readonly events: Map<Message<unknown>, Adapter>;
 }
 
@@ -206,6 +208,7 @@ function newMount(
   lens: ErasedLens | undefined,
   service: ((service: unknown) => unknown) | undefined,
   guard: MountDef["guard"],
+  facts: MountDef["facts"],
   lower: MountDef["lower"],
 ): MountDef {
   return {
@@ -220,6 +223,7 @@ function newMount(
     service,
     guard,
     rootGuard: undefined,
+    facts,
     lower,
     events: new Map(),
   };
@@ -286,7 +290,7 @@ class RegistrarImpl implements Registrar<unknown, unknown, unknown, unknown, unk
     const lower =
       onOutput === undefined
         ? undefined
-        : (output: unknown, port: Port<unknown>) => onOutput(output, port, slot);
+        : (output: unknown, port: Port<unknown, unknown>) => onOutput(output, port, slot);
     const guard = binding.guard as MountDef["guard"];
     const index = b.mounts.length;
     b.mounts.push(
@@ -297,6 +301,7 @@ class RegistrarImpl implements Registrar<unknown, unknown, unknown, unknown, unk
         eraseLens(binding.lens as Lens<unknown, unknown> | OptionalLens<unknown, unknown>),
         binding.service as ((service: unknown) => unknown) | undefined,
         guard,
+        binding.facts as MountDef["facts"],
         lower,
       ),
     );
@@ -304,7 +309,7 @@ class RegistrarImpl implements Registrar<unknown, unknown, unknown, unknown, unk
     runRegister(b, index, child);
   }
 
-  event<Ev>(message: Message<Ev>, adapt: (event: Ev, port: Port<unknown>) => void): void {
+  event<Ev>(message: Message<Ev>, adapt: (event: Ev, port: Port<unknown, unknown>) => void): void {
     this.#checkLive();
     const def = this.#builder.mounts[this.#mount] as MountDef;
     const m = message as Message<unknown>;
@@ -347,7 +352,7 @@ export class Registry<S, Svc> {
       b.problems.push({ kind: "rootHasOutputs" });
     this.#hasRoot = true;
     const c = component as AnyComponent;
-    b.mounts.push(newMount(c, "/", -1, undefined, undefined, undefined, undefined));
+    b.mounts.push(newMount(c, "/", -1, undefined, undefined, undefined, undefined, undefined));
     runRegister(b, 0, c);
   }
 
@@ -411,6 +416,12 @@ export class Registry<S, Svc> {
         const problem = placeRootGuard(mounts, pending, rootGuards);
         if (problem !== undefined) problems.push(problem);
       }
+    }
+    for (const def of mounts) {
+      const bound = def.facts !== undefined;
+      if (def.component.readsFacts && !bound) problems.push({ kind: "noFacts", path: def.path });
+      if (!def.component.readsFacts && bound)
+        problems.push({ kind: "undeclaredFacts", path: def.path });
     }
     for (let i = 0; i < mounts.length; i++) {
       const def = mounts[i] as MountDef;

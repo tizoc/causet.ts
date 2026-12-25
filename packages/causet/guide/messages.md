@@ -93,6 +93,41 @@ assert.equal(doorSensor.level(sensor), "trace");
 assert.deepEqual(doorSensor.fields(sensor), [["ajar", "true"]]);
 ```
 
+<!-- snippet: log-values -->
+```ts
+import assert from "node:assert/strict";
+import { message } from "causet";
+
+type SyncAction =
+  | { readonly kind: "sync.lost"; readonly peer: number }
+  | { readonly kind: "sync.received"; readonly peer: number; readonly blocks: readonly bigint[] }
+  | { readonly kind: "sync.ping"; readonly peer: number }
+  | { readonly kind: "sync.tick" };
+const syncAction = message<SyncAction>("sync.action", {
+  // For every kind that has one and lists no fields of its own.
+  sharedFields: ["peer"],
+  fields: {
+    // How many blocks came, rather than all of them.
+    "sync.received": [
+      "peer",
+      { as: "count", get: (m) => m.blocks.length },
+      { as: "version", get: () => 2 },
+    ],
+    // None at all.
+    "sync.ping": [],
+  },
+});
+
+assert.deepEqual(syncAction.fields({ kind: "sync.lost", peer: 7 }), [["peer", "7"]]);
+assert.deepEqual(syncAction.fields({ kind: "sync.received", peer: 7, blocks: [1n, 2n] }), [
+  ["peer", "7"],
+  ["count", "2"],
+  ["version", "2"],
+]);
+assert.deepEqual(syncAction.fields({ kind: "sync.ping", peer: 7 }), []);
+assert.deepEqual(syncAction.fields({ kind: "sync.tick" }), []);
+```
+
 <!-- snippet: nested -->
 ```ts
 import assert from "node:assert/strict";

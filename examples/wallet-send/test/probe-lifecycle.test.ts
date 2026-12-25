@@ -136,13 +136,13 @@ test("a probe hydrates the send, which is tried again once both stores are done"
     if (cacheFirst) ackPartial(f, true);
     else ackCache(f, true);
     assert.equal(f.rec.collects.length, 2, "tried again");
-    assert.ok(!f.node.state.deadlines.values().some((a) => a.answer.kind === "hydration"));
+    assert.ok(f.node.state.deadlines.isEmpty());
 
     // One probe per send: still short of funds, it is rejected.
     const next = f.rec.collects[1]?.request;
     assert.ok(next);
-    f.node.dispatch(f.mount, {
-      kind: "node.persisted_page",
+    f.node.dispatch(f.wallet, {
+      kind: "wallet_send.persisted_page",
       request: next,
       result: page(next, [], 0, 0, true),
     });
@@ -190,7 +190,7 @@ test("another start waits for the probe", () => {
   const [f] = setup([30]);
   connect(f, 2, f.node.state.chainRoot);
   reachHydration(f);
-  assert.equal(f.node.dispatch(f.mount, { kind: "node.start", rpcId }), "disabled");
+  assert.equal(f.node.dispatch(f.wallet, { kind: "wallet_send.start", rpcId }), "disabled");
   assert.equal(f.rec.collects.length, 1);
   assert.equal(f.rec.sends.length, 1, "one probe out at a time");
 });
@@ -333,14 +333,15 @@ test("an unseeded wallet waits and a seeded one rejects", () => {
   f.node.dispatch(f.ledger, { kind: "ledger.seeded" });
   const next = f.rec.collects[1]?.request;
   assert.ok(next);
-  f.node.dispatch(f.mount, {
-    kind: "node.persisted_page",
+  f.node.dispatch(f.wallet, {
+    kind: "wallet_send.persisted_page",
     request: next,
     result: page(next, [], 0, 0, true),
   });
   assert.match(error(f), /insufficient/);
   assert.ok(f.node.state.ledger.forgotten(rpcId));
   assert.ok(f.node.state.deadlines.isEmpty());
+  assert.deepEqual(f.node.state.walletSend.awaited(), []);
 });
 
 // Regression: a store acknowledgement names its hydration. One of a
@@ -412,8 +413,8 @@ test("a failed partial write can be probed again", () => {
   f.node.dispatch(f.mount, { kind: "node.send", rpcId: secondRpcId, req: request() });
   const next = f.rec.collects.at(-1)?.request;
   assert.ok(next);
-  f.node.dispatch(f.mount, {
-    kind: "node.persisted_page",
+  f.node.dispatch(f.wallet, {
+    kind: "wallet_send.persisted_page",
     request: next,
     result: page(next, [], 0, 0, true),
   });

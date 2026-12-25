@@ -26,6 +26,7 @@ export {
   type BugReport,
   type BusDepths,
   type Execution,
+  type FactsInfo,
   type FaultInfo,
   type InlineCall,
   type InlineEntry,

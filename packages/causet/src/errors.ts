@@ -58,6 +58,13 @@ export type Problem =
   | { readonly kind: "slotBoundTwice"; readonly path: string }
   /** The child reports Outputs and the slot binds no lowerer. */
   | { readonly kind: "noLowerer"; readonly path: string }
+  /** The component reads facts and its slot binds none, or it is the root, which no slot holds. */
+  | { readonly kind: "noFacts"; readonly path: string }
+  /**
+   * The slot binds facts and the component does not declare that it reads
+   * them (`readsFacts`), so another slot could omit them unreported.
+   */
+  | { readonly kind: "undeclaredFacts"; readonly path: string }
   | { readonly kind: "eventRegisteredTwice"; readonly path: string; readonly event: string }
   | { readonly kind: "instanceCollision"; readonly first: string; readonly second: string }
   /** A component with Effects whose Service no projection reaches at `at`. */
@@ -89,6 +96,10 @@ export function problemMessage(problem: Problem): string {
       return `slot ${problem.path} bound twice`;
     case "noLowerer":
       return `${problem.path} reports Outputs but has no lowerer`;
+    case "noFacts":
+      return `${problem.path} reads facts but no slot binds them`;
+    case "undeclaredFacts":
+      return `${problem.path} is given facts but does not declare that it reads them (\`readsFacts\`)`;
     case "eventRegisteredTwice":
       return `${problem.path} registered Event ${problem.event} twice`;
     case "instanceCollision":

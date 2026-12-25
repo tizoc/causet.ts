@@ -2,10 +2,18 @@
 // State given to it, with what it emitted returned.
 
 import { enterBugScope, intoReport, leaveBugScope, takeBugs } from "./bug.ts";
-import type { ActionOf, AnyComponent, EffectOf, Emission, OutputOf, StateOf } from "./component.ts";
+import type {
+  ActionOf,
+  AnyComponent,
+  EffectOf,
+  Emission,
+  FactsOf,
+  OutputOf,
+  StateOf,
+} from "./component.ts";
 import { checkSynchronous } from "./errors.ts";
 import type { SessionId, Timestamp } from "./ids.ts";
-import { type Collected, ReducerCtx } from "./kernel.ts";
+import { type Collected, noFacts, ReducerCtx } from "./kernel.ts";
 import type { Meta } from "./meta.ts";
 import type { BugReport } from "./observe.ts";
 
@@ -26,6 +34,8 @@ export class Harness {
   #last: Timestamp = 0;
   #nextId = 1;
   #now: Timestamp = 0;
+  /** What the next reducer is told. */
+  #facts: unknown = noFacts;
   readonly #reports: BugReport[] = [];
 
   constructor(options: { readonly session?: SessionId } = {}) {
@@ -35,6 +45,15 @@ export class Harness {
   /** Sets the time the next reduction runs at. */
   at(now: Timestamp): void {
     this.#now = now;
+  }
+
+  /**
+   * Supplies the facts of the next reducer to run, `component`'s, as its slot
+   * would compute them. Each reducer has its own: supply them again before
+   * the next. A refused Action runs no reducer and leaves them.
+   */
+  facts<C extends AnyComponent>(_component: C, facts: FactsOf<C>): void {
+    this.#facts = facts;
   }
 
   /** The time the next reduction would run at: `at`'s, or the last one's when the clock stood still or stepped back. */
@@ -71,7 +90,8 @@ export class Harness {
     const meta: Meta = { id: this.#nextId++, depth: 1, time, origin: undefined };
     this.#last = time;
     const collected: Collected = { session: this.#session, emissions: [] };
-    const ctx = new ReducerCtx(undefined, collected, 0, state, meta, undefined);
+    const ctx = new ReducerCtx(undefined, collected, 0, state, this.#facts, meta, undefined);
+    this.#facts = noFacts;
     enterBugScope();
     try {
       checkSynchronous(component.reduce(ctx, action, meta), "a reducer");

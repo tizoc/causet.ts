@@ -241,3 +241,105 @@ assert.deepEqual(store.state.sender.sent, [7]);
 assert.deepEqual(store.state.sender.refused, [7]);
 assert.equal(store.state.balance, 3);
 ```
+
+<!-- snippet: facts -->
+```ts
+import assert from "node:assert/strict";
+import { child, component, field, Harness, message, rootPath, Store } from "causet";
+
+interface WorkerState {
+  readonly waiting: readonly number[];
+  readonly running: readonly number[];
+}
+
+type WorkerAction =
+  | { readonly kind: "worker.add"; readonly job: number }
+  | { readonly kind: "worker.finish"; readonly job: number };
+type Done = { readonly kind: "worker.done"; readonly job: number };
+
+/** What the worker is told: a setting its parent keeps. */
+interface Limit {
+  readonly limit: number;
+}
+
+/** Moves waiting jobs to running, up to the limit. */
+function start({ waiting, running }: WorkerState, { limit }: Limit): WorkerState {
+  const free = Math.max(0, limit - running.length);
+  return { waiting: waiting.slice(free), running: [...running, ...waiting.slice(0, free)] };
+}
+
+/** Runs jobs, as many at once as the application allows. */
+const worker = component<WorkerState, undefined, Limit>()({
+  name: "worker",
+  actions: message<WorkerAction>("worker.action"),
+  outputs: message<Done>("worker.output"),
+  readsFacts: true, // so freezing checks that every slot binds them
+  reduce(ctx, { kind, job }) {
+    // The limit is the parent's; how many run now, only the worker knows.
+    const limit = ctx.facts;
+    if (kind === "worker.add") {
+      ctx.update((s) => start({ ...s, waiting: [...s.waiting, job] }, limit));
+    } else {
+      ctx.update((s) => start({ ...s, running: s.running.filter((j) => j !== job) }, limit));
+      ctx.emitOutput({ kind: "worker.done", job });
+    }
+  },
+});
+
+type Record = { readonly kind: "history.record"; readonly job: number };
+
+/** Keeps the jobs done. It knows nothing of the worker. */
+const history = component<readonly number[]>()({
+  name: "history",
+  actions: message<Record>("history.action"),
+  reduce(ctx, { job }) {
+    ctx.update((jobs) => [...jobs, job]);
+  },
+});
+
+interface AppState {
+  readonly limit: number;
+  readonly worker: WorkerState;
+  readonly history: readonly number[];
+}
+
+const workerSlot = child<AppState>()("worker", worker);
+const historySlot = child<AppState>()("history", history);
+
+type SetLimit = { readonly kind: "app.set_limit"; readonly limit: number };
+
+const app = component<AppState>()({
+  name: "app",
+  actions: message<SetLimit>("app.action"),
+  reduce(ctx, { limit }) {
+    ctx.update((s) => ({ ...s, limit }));
+  },
+  register(r) {
+    r.child(workerSlot, {
+      lens: field("worker"),
+      facts: ({ limit }) => ({ limit }),
+      // The history acts on it, and the parent has nothing to decide.
+      onOutput: ({ job }, port) => port.toChild(historySlot, { kind: "history.record", job }),
+    });
+    r.child(historySlot, { lens: field("history") });
+  },
+});
+
+const state: AppState = { limit: 1, worker: { waiting: [], running: [] }, history: [] };
+const { store } = Store.startOrThrow(app, { state, services: undefined });
+const appMount = store.mountOrThrow(rootPath(app));
+const workerMount = store.mountOrThrow(rootPath(app).child(workerSlot));
+
+for (const job of [1, 2, 3]) store.dispatchOrThrow(workerMount, { kind: "worker.add", job });
+assert.deepEqual(store.state.worker.running, [1]);
+store.dispatchOrThrow(appMount, { kind: "app.set_limit", limit: 2 });
+store.dispatchOrThrow(workerMount, { kind: "worker.finish", job: 1 });
+assert.deepEqual(store.state.worker.running, [2, 3]);
+assert.deepEqual(store.state.history, [1]);
+
+// Alone, under a harness, the test says what the facts are.
+const harness = new Harness();
+harness.facts(worker, { limit: 0 });
+const alone = harness.reduce(worker, state.worker, { kind: "worker.add", job: 1 });
+assert.deepEqual(alone.state, { waiting: [1], running: [] });
+```

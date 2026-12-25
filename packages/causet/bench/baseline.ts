@@ -133,7 +133,7 @@ interface BenchServices {
 const aSlot = child<BenchState>()("a", kid);
 const bSlot = child<BenchState>()("b", kid);
 
-function lowerDone(_: Done, port: Port<BenchAction>): void {
+function lowerDone(_: Done, port: Port<BenchAction, BenchState>): void {
   for (let i = 0; i < 4; i++) port.emitAction(noop(i));
 }
 

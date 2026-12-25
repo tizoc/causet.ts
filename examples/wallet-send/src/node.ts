@@ -1,10 +1,11 @@
 // The light node around wallet send: the root component, which holds the
 // rest of the node (the RPC requests, the chain's UTXO root, the mempool),
-// reads it to give its children their context (`planStart`,
-// `collectionGuard`, a hydration's peers and mempool spends), owns the
-// node's own I/O, and lowers its children's Outputs into its own Actions.
-// Its children are wallet send, partial-ledger sync (which hydrates a send
-// that lacks data) and the network layer, `peers`.
+// reads it to tell its children what they need of it (`sendFacts`, a
+// hydration's peers and mempool spends), answers RPCs, and lowers its
+// children's Outputs: into its own Actions where it has something to decide
+// or record, straight to a sibling where it does not. Its children are
+// wallet send, partial-ledger sync (which hydrates a send that lacks data)
+// and the network layer, `peers`.
 
 import {
   bugCondition,
@@ -13,9 +14,7 @@ import {
   field,
   message,
   Pending,
-  type Reply,
   type RequestId,
-  type Timer,
   type Timestamp,
   timerFired,
 } from "causet";
@@ -37,9 +36,7 @@ import { Mempool } from "./mempool.ts";
 import {
   type LedgerStores,
   type PartialLedgerAction,
-  type PartialLedgerOutput,
   PartialLedgerState,
-  partialLedgerOutput,
   partialLedgerSync,
   type Verifier,
 } from "./partial-ledger.ts";
@@ -49,23 +46,19 @@ import {
   type PeersState,
   peers,
   peersInvariants,
-  peersOutput,
   requestKey,
   serving,
   type Wire,
 } from "./peers.ts";
+import { validatePersistedChunk, WalletSendState } from "./state.ts";
 import {
-  type CollectRequest,
-  type MempoolRequest,
-  type PageResult,
-  type ProveRequest,
-  validatePersistedChunk,
-  WalletSendState,
-} from "./state.ts";
-import {
+  ANSWER_TIMEOUT,
   type CollectionGuard,
+  type SendFacts,
+  type SendServices,
   type StartPlan,
-  type WalletSendOutput,
+  TIMED_OUT,
+  type WalletSendAction,
   walletSend,
 } from "./wallet-send.ts";
 
@@ -77,23 +70,10 @@ export interface RpcRequest {
   readonly status: RpcStatus;
 }
 
-/** Which answer a send waits for, by the request it answers. */
-export type Answer =
-  /** The next persisted page of a collection attempt. */
-  | { readonly kind: "page"; readonly request: RequestId }
-  /** The proof of an attempt. */
-  | { readonly kind: "proof"; readonly request: RequestId }
-  /** A hydration, by its query. */
-  | { readonly kind: "hydration"; readonly request: RequestId };
-
-function sameAnswer(a: Answer, b: Answer): boolean {
-  return a.kind === b.kind && a.request.equals(b.request);
-}
-
-/** An answer a send waits for. */
-export interface Awaited {
+/** A hydration a send waits for, by its query. */
+export interface AwaitedHydration {
   readonly rpcId: RpcId;
-  readonly answer: Answer;
+  readonly query: RequestId;
 }
 
 export interface NodeState {
@@ -107,19 +87,13 @@ export interface NodeState {
   readonly ledger: PartialLedgerState;
   readonly peers: PeersState;
   /**
-   * A deadline for every answer the node waits for, by the deadline's own
-   * ID: armed with each request it sends out, cleared by that answer. A send
-   * can wait for two at once (a hydration query still out while a restarted
-   * collection reads pages), so each has its own.
+   * A deadline for every hydration a send waits for, by the deadline's own
+   * ID: armed as it begins, cleared as it ends. Wallet send keeps its own for
+   * pages and proofs, and can be waiting for one of those too (a hydration
+   * query still out while a restarted collection reads pages).
    */
-  readonly deadlines: Pending<Awaited>;
+  readonly deadlines: Pending<AwaitedHydration>;
 }
-
-/**
- * How long a send waits for any one answer (a page, a proof, a hydration)
- * before it gives up: 30 s, in nanoseconds.
- */
-export const ANSWER_TIMEOUT = 30_000_000_000;
 
 export function nodeState(tip: BlockHash, root: Root): NodeState {
   return {
@@ -145,14 +119,20 @@ export function rpcPending(state: NodeState, rpcId: RpcId): boolean {
 }
 
 /**
- * The children's invariants; that no send works while its hydration probes
- * or stores; and that every probe out is a request the network has
- * outstanding. What is wrong, if anything.
+ * The children's invariants; that every hydration deadline is for one a send
+ * still waits for; that no send works while its hydration probes or stores;
+ * and that every probe out is a request the network has outstanding. What is
+ * wrong, if anything.
  */
 export function nodeInvariants(state: NodeState): string | undefined {
   const broken =
     state.walletSend.invariants() ?? state.ledger.invariants() ?? peersInvariants(state.peers);
   if (broken !== undefined) return broken;
+  for (const { rpcId, query } of state.deadlines.values()) {
+    if (!state.ledger.hydrationQuery(rpcId)?.equals(query)) {
+      return `a deadline outlived its hydration: ${showRpc(rpcId)}'s ${query.toString()}`;
+    }
+  }
   const working = state.walletSend.working().find((r) => hydrating(state, r));
   if (working !== undefined) return `${showRpc(working)} works while its hydration is out`;
   for (const probe of state.ledger.jobList()) {
@@ -170,55 +150,22 @@ export function nodeInvariants(state: NodeState): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// The node's Services: the UTXO database, the prover, the RPC transport, and
-// partial-ledger sync's network, verifier and stores. Each answers through
-// the Event it is given a Reply for.
-
-export interface Collected {
-  readonly kind: "node.collected";
-  readonly request: CollectRequest;
-  readonly result: PageResult;
-}
-
-export const collected = message<Collected>("node.collected");
-
-/** A proof's result: the transaction, or why the prover failed. */
-export type ProofResult =
-  | { readonly ok: true; readonly tx: SubmittedTx }
-  | { readonly ok: false; readonly error: string };
-
-export interface Proved {
-  readonly kind: "node.proved";
-  readonly requestId: RequestId;
-  readonly rpcId: RpcId;
-  readonly result: ProofResult;
-}
-
-export const proved = message<Proved>("node.proved");
-
-export interface UtxoDb {
-  collect(request: CollectRequest, reply: Reply<Collected>): void;
-}
-
-export interface Prover {
-  prove(request: ProveRequest, reply: Reply<Proved>): void;
-}
+// The node's Services: the RPC transport, and its children's: wallet send's
+// UTXO database and prover, partial-ledger sync's network, verifier and
+// stores.
 
 export interface Responder {
   respond(rpcId: RpcId, response: SendResponse): void;
 }
 
 /** The Services of every component of the node. */
-export interface NodeServices {
-  /** Reads the proved UTXOs partial-ledger sync stored. */
-  readonly db: UtxoDb;
-  readonly prover: Prover;
+export interface NodeServices extends SendServices {
   readonly responder: Responder;
   readonly wire: Wire;
   readonly verifier: Verifier;
   readonly stores: LedgerStores;
   /** The answer deadlines, the network's timeouts, hydration's retries. */
-  readonly timer: Timer;
+  readonly timer: SendServices["timer"];
 }
 
 // ---------------------------------------------------------------------------
@@ -227,37 +174,26 @@ export interface NodeServices {
 export type NodeAction =
   /** A wallet-send RPC arrives, and wallet send starts on it. */
   | { readonly kind: "node.send"; readonly rpcId: RpcId; readonly req: SendRequest }
-  | { readonly kind: "node.start"; readonly rpcId: RpcId }
   | { readonly kind: "node.cancel"; readonly rpcId: RpcId }
-  /** The heartbeat: at most one mempool page continues, round robin. */
+  /** The heartbeat. */
   | { readonly kind: "node.check_timeouts" }
-  /** A deadline fired: if its send still waits on that answer, the send gives up. */
+  /** A hydration's deadline fired: if its send still waits on it, the send gives up. */
   | { readonly kind: "node.expired"; readonly deadline: RequestId }
-  | { readonly kind: "node.scan_mempool"; readonly request: MempoolRequest }
-  | {
-      readonly kind: "node.persisted_page";
-      readonly request: CollectRequest;
-      readonly result: PageResult;
-    }
-  | {
-      readonly kind: "node.proved";
-      readonly requestId: RequestId;
-      readonly rpcId: RpcId;
-      readonly result: ProofResult;
-    }
-  /** Lowered from wallet send. */
-  | { readonly kind: "node.collect"; readonly request: CollectRequest }
-  | { readonly kind: "node.prove"; readonly request: ProveRequest }
+  /** Lowered from wallet send, as `node.submit` and `node.respond` are. */
   | {
       readonly kind: "node.hydration_query";
       readonly rpcId: RpcId;
       readonly anchorRoot: Root;
       readonly selectionError: string;
     }
-  | { readonly kind: "node.hydration_forget"; readonly rpcId: RpcId }
-  /** Lowered from partial-ledger sync and the network. */
-  | { readonly kind: "node.ledger"; readonly output: PartialLedgerOutput }
-  | { readonly kind: "node.peers"; readonly output: PeersOutput }
+  /** Lowered from partial-ledger sync: a hydration began, or ended. */
+  | { readonly kind: "node.hydration_began"; readonly rpcId: RpcId; readonly query: RequestId }
+  | {
+      readonly kind: "node.hydration_ended";
+      readonly rpcId: RpcId;
+      /** Why it cannot be tried again, if it cannot. */
+      readonly error: string | undefined;
+    }
   | { readonly kind: "node.submit"; readonly tx: SubmittedTx }
   | { readonly kind: "node.respond"; readonly rpcId: RpcId; readonly response: SendResponse }
   /**
@@ -274,16 +210,9 @@ export type NodeAction =
   /** Test only: drops an RPC without answering it, which the node itself never does. */
   | { readonly kind: "node.rpc_gone"; readonly rpcId: RpcId };
 
-export const nodeAction = message<NodeAction>("node.action", {
-  nested: {
-    "node.ledger": { field: "output", message: partialLedgerOutput },
-    "node.peers": { field: "output", message: peersOutput },
-  },
-});
+export const nodeAction = message<NodeAction>("node.action");
 
 export type NodeEffect =
-  | { readonly kind: "node.collect"; readonly request: CollectRequest }
-  | { readonly kind: "node.prove"; readonly request: ProveRequest }
   | { readonly kind: "node.respond"; readonly rpcId: RpcId; readonly response: SendResponse }
   | { readonly kind: "node.arm"; readonly deadline: RequestId };
 
@@ -297,155 +226,42 @@ export const node = component<NodeState, NodeServices>()({
   name: "node",
   actions: nodeAction,
   effects: nodeEffect,
-  // The enabling checks that read the RPC and wallet send.
   isEnabled(state, action) {
-    const ws = state.walletSend;
     switch (action.kind) {
       case "node.send":
         return !state.rpc.has(action.rpcId);
-      // Not while the send's probe is out or its results are being stored:
-      // a collection started then would outlive the hydration, whose own
-      // retry would then be refused.
-      case "node.start":
-        return (
-          rpcPending(state, action.rpcId) &&
-          ws.canStart(action.rpcId) &&
-          !hydrating(state, action.rpcId)
-        );
       case "node.cancel":
-        return ws.hasWork(action.rpcId);
-      case "node.scan_mempool":
-        return ws.isCollectingMempool(action.request);
-      case "node.persisted_page":
-        return ws.isCollectingPersisted(action.request);
-      case "node.proved":
-        return ws.isProving(action.rpcId, action.requestId);
+        return state.walletSend.hasWork(action.rpcId);
       default:
         return true;
     }
   },
-  reduce(ctx, action, meta) {
+  reduce(ctx, action) {
     switch (action.kind) {
       case "node.send": {
         const rpc = new Map(ctx.state.rpc);
         rpc.set(action.rpcId, { req: action.req, status: "pending" });
         ctx.set({ ...ctx.state, rpc });
-        ctx.emitAction({ kind: "node.start", rpcId: action.rpcId });
-        return;
-      }
-      case "node.start": {
-        const plan = planStart(ctx.state, action.rpcId, meta.time);
-        ctx.reduceChild(WALLET_SEND, { kind: "wallet_send.start", rpcId: action.rpcId, plan });
+        ctx.toChild(WALLET_SEND, { kind: "wallet_send.start", rpcId: action.rpcId });
         return;
       }
       case "node.cancel":
         // Nothing of the cancelled work is awaited any more.
-        ctx.set(forgetDeadlines(ctx.state, action.rpcId));
+        ctx.set(hydrationEnded(ctx.state, action.rpcId));
         ctx.reduceChild(WALLET_SEND, { kind: "wallet_send.cancel", rpcId: action.rpcId });
         return;
-      case "node.check_timeouts": {
-        const next = ctx.state.walletSend.nextMempoolScanRequest();
-        if (!next.ok) {
-          bugCondition("wallet-send mempool scan readiness is inconsistent", {
-            rpc_id: showRpc(next.rpcId),
-          });
-        } else if (next.request !== undefined) {
-          ctx.emitAction({ kind: "node.scan_mempool", request: next.request });
-        }
+      case "node.check_timeouts":
+        ctx.toChild(WALLET_SEND, { kind: "wallet_send.continue_scans" });
         return;
-      }
-      case "node.scan_mempool": {
-        const { request } = action;
-        const state = ctx.state;
-        const guard = collectionGuard(state, request.rpcId, request.requestId);
-        const chunk =
-          guard === "continue"
-            ? state.mempool.ownedOutputsChunk(
-                request.cursor,
-                request.maxScanPositions,
-                request.maxMatches,
-              )
-            : undefined;
-        ctx.reduceChild(WALLET_SEND, { kind: "wallet_send.mempool_chunk", request, guard, chunk });
-        return;
-      }
-      case "node.persisted_page": {
-        const { request, result } = action;
-        ctx.set(answered(ctx.state, { kind: "page", request: request.requestId }));
-        const state = ctx.state;
-        const guard = collectionGuard(state, request.rpcId, request.requestId);
-        const spent = new Set<Commitment>();
-        if (
-          result.ok &&
-          guard === "continue" &&
-          validatePersistedChunk(request, result.chunk) === undefined
-        ) {
-          for (const [c] of result.chunk.utxos) if (state.mempool.hasSpend(c)) spent.add(c);
-        }
-        ctx.reduceChild(WALLET_SEND, {
-          kind: "wallet_send.owned_chunk",
-          request,
-          result,
-          guard,
-          spent,
-        });
-        return;
-      }
-      case "node.proved": {
-        const { requestId, rpcId, result } = action;
-        ctx.set(answered(ctx.state, { kind: "proof", request: requestId }));
-        const pending = rpcPending(ctx.state, rpcId);
-        ctx.reduceChild(
-          WALLET_SEND,
-          result.ok
-            ? { kind: "wallet_send.prepared", requestId, rpcId, tx: result.tx, rpcPending: pending }
-            : {
-                kind: "wallet_send.proving_rejected",
-                requestId,
-                rpcId,
-                error: result.error,
-                rpcPending: pending,
-              },
-        );
-        return;
-      }
-      case "node.collect": {
-        const deadline = ctx.newRequest();
-        ctx.set(
-          awaitAnswer(ctx.state, deadline, action.request.rpcId, {
-            kind: "page",
-            request: action.request.requestId,
-          }),
-        );
-        ctx.emitEffect({ kind: "node.collect", request: action.request });
-        ctx.emitEffect({ kind: "node.arm", deadline });
-        return;
-      }
-      case "node.prove": {
-        const deadline = ctx.newRequest();
-        ctx.set(
-          awaitAnswer(ctx.state, deadline, action.request.rpcId, {
-            kind: "proof",
-            request: action.request.requestId,
-          }),
-        );
-        ctx.emitEffect({ kind: "node.prove", request: action.request });
-        ctx.emitEffect({ kind: "node.arm", deadline });
-        return;
-      }
       case "node.expired": {
-        // An answer that came in time cleared its deadline: stale.
+        // A hydration that ended in time cleared its deadline: stale.
         const taken = ctx.state.deadlines.take(action.deadline);
         if (taken === undefined) return;
-        const [awaited, deadlines] = taken;
+        const [{ rpcId, query }, deadlines] = taken;
         ctx.set({ ...ctx.state, deadlines });
-        // So is one whose attempt has ended since, whatever ended it.
-        if (!stillAwaited(ctx.state, awaited)) return;
-        const rpcId = awaited.rpcId;
-        ctx.set(forgetDeadlines(ctx.state, rpcId));
+        if (!ctx.state.ledger.hydrationQuery(rpcId)?.equals(query)) return;
         ctx.reduceChild(WALLET_SEND, { kind: "wallet_send.cancel", rpcId });
-        const response = rejected("timed out waiting for an answer");
-        ctx.emitAction({ kind: "node.respond", rpcId, response });
+        ctx.emitAction({ kind: "node.respond", rpcId, response: rejected(TIMED_OUT) });
         return;
       }
       case "node.hydration_query":
@@ -454,61 +270,31 @@ export const node = component<NodeState, NodeServices>()({
           hydrationQuery(ctx.state, action.rpcId, action.anchorRoot, action.selectionError),
         );
         return;
-      case "node.hydration_forget":
-        ctx.reduceChild(LEDGER, { kind: "ledger.forget", rpcId: action.rpcId });
-        return;
-      case "node.ledger": {
-        const output = action.output;
-        switch (output.kind) {
-          case "ledger.request":
-            ctx.reduceChild(PEERS, {
-              kind: "peers.request",
-              peer: output.peer,
-              correlation: output.job,
-              request: output.request,
-            });
-            return;
-          // A hydration began: the send is syncing, and waits for it at most
-          // `ANSWER_TIMEOUT`.
-          case "ledger.syncing": {
-            const rpc = ctx.state.rpc.get(output.rpcId);
-            if (rpc !== undefined) {
-              const all = new Map(ctx.state.rpc);
-              all.set(output.rpcId, { ...rpc, status: "syncing" });
-              ctx.set({ ...ctx.state, rpc: all });
-            }
-            const deadline = ctx.newRequest();
-            ctx.set(
-              awaitAnswer(ctx.state, deadline, output.rpcId, {
-                kind: "hydration",
-                request: output.query,
-              }),
-            );
-            ctx.emitEffect({ kind: "node.arm", deadline });
-            return;
-          }
-          case "ledger.retry":
-            ctx.set(hydrationEnded(ctx.state, output.rpcId));
-            if (rpcPending(ctx.state, output.rpcId)) {
-              ctx.emitAction({ kind: "node.start", rpcId: output.rpcId });
-            }
-            return;
-          case "ledger.rejected":
-            ctx.set(hydrationEnded(ctx.state, output.rpcId));
-            if (rpcPending(ctx.state, output.rpcId)) {
-              ctx.reduceChild(WALLET_SEND, {
-                kind: "wallet_send.rejected",
-                rpcId: output.rpcId,
-                error: output.error,
-              });
-            }
-            return;
-        }
+      // The send is syncing, and waits for the hydration at most
+      // `ANSWER_TIMEOUT`.
+      case "node.hydration_began": {
+        const { rpcId, query } = action;
+        const deadline = ctx.newRequest();
+        const rpc = new Map(ctx.state.rpc);
+        const waiting = rpc.get(rpcId);
+        if (waiting !== undefined) rpc.set(rpcId, { ...waiting, status: "syncing" });
+        const deadlines = ctx.state.deadlines.add(deadline, { rpcId, query });
+        ctx.set({ ...ctx.state, rpc, deadlines });
+        ctx.emitEffect({ kind: "node.arm", deadline });
         return;
       }
-      case "node.peers":
-        ctx.reduceChild(LEDGER, lowerPeers(action.output));
+      case "node.hydration_ended": {
+        const { rpcId, error } = action;
+        ctx.set(hydrationEnded(ctx.state, rpcId));
+        if (!rpcPending(ctx.state, rpcId)) return;
+        ctx.toChild(
+          WALLET_SEND,
+          error === undefined
+            ? { kind: "wallet_send.start", rpcId }
+            : { kind: "wallet_send.rejected", rpcId, error },
+        );
         return;
+      }
       case "node.submit":
         ctx.set({ ...ctx.state, mempool: ctx.state.mempool.submit(action.tx) });
         return;
@@ -516,7 +302,7 @@ export const node = component<NodeState, NodeServices>()({
       // told to cancel whatever it still holds for it.
       case "node.respond": {
         const { rpcId, response } = action;
-        const state = forgetDeadlines(ctx.state, rpcId);
+        const state = hydrationEnded(ctx.state, rpcId);
         if (!state.rpc.has(rpcId)) {
           ctx.set(state);
           return;
@@ -551,12 +337,6 @@ export const node = component<NodeState, NodeServices>()({
   },
   handle(ctx, effect) {
     switch (effect.kind) {
-      case "node.collect":
-        ctx.service.db.collect(effect.request, ctx.reply(collected));
-        return;
-      case "node.prove":
-        ctx.service.prover.prove(effect.request, ctx.reply(proved));
-        return;
       case "node.respond":
         ctx.service.responder.respond(effect.rpcId, effect.response);
         return;
@@ -568,74 +348,65 @@ export const node = component<NodeState, NodeServices>()({
   register(r) {
     r.child(WALLET_SEND, {
       lens: field("walletSend"),
-      onOutput: (output, port) => port.emitAction(lowerWalletSend(output)),
+      service: (services) => services,
+      guard: maySend,
+      facts: sendFacts,
+      onOutput(output, port) {
+        switch (output.kind) {
+          case "wallet_send.hydration_query":
+            port.emitAction({ ...output, kind: "node.hydration_query" });
+            return;
+          case "wallet_send.hydration_forget":
+            port.toChild(LEDGER, { kind: "ledger.forget", rpcId: output.rpcId });
+            return;
+          case "wallet_send.submit":
+            port.emitAction({ kind: "node.submit", tx: output.tx });
+            return;
+          case "wallet_send.respond":
+            port.emitAction({ ...output, kind: "node.respond" });
+            return;
+        }
+      },
     });
     r.child(LEDGER, {
       lens: field("ledger"),
       service: (services) => services,
-      onOutput: (output, port) => port.emitAction({ kind: "node.ledger", output }),
+      onOutput(output, port) {
+        switch (output.kind) {
+          case "ledger.request": {
+            const { peer, job, request } = output;
+            port.toChild(PEERS, { kind: "peers.request", peer, correlation: job, request });
+            return;
+          }
+          case "ledger.syncing":
+            port.emitAction({ ...output, kind: "node.hydration_began" });
+            return;
+          case "ledger.retry": {
+            const { rpcId } = output;
+            port.emitAction({ kind: "node.hydration_ended", rpcId, error: undefined });
+            return;
+          }
+          case "ledger.rejected":
+            port.emitAction({ ...output, kind: "node.hydration_ended" });
+            return;
+        }
+      },
     });
+    // The network's answers are partial-ledger sync's.
     r.child(PEERS, {
       lens: field("peers"),
       service: (services) => services,
-      onOutput: (output, port) => port.emitAction({ kind: "node.peers", output }),
+      onOutput: (output, port) => port.toChild(LEDGER, lowerPeers(output)),
     });
-    r.event(collected, (event, port) =>
-      port.emitAction({
-        kind: "node.persisted_page",
-        request: event.request,
-        result: event.result,
-      }),
-    );
-    r.event(proved, (event, port) => port.emitAction(event));
     r.event(timerFired, (fired, port) =>
       port.emitAction({ kind: "node.expired", deadline: fired.request }),
     );
   },
 });
 
-/** Arms a deadline, `deadline`, for an answer `rpcId` now waits for. */
-function awaitAnswer(
-  state: NodeState,
-  deadline: RequestId,
-  rpcId: RpcId,
-  answer: Answer,
-): NodeState {
-  return { ...state, deadlines: state.deadlines.add(deadline, { rpcId, answer }) };
-}
-
-/**
- * Whether the send still waits for this answer: the attempt that asked is
- * still the send's current one.
- */
-function stillAwaited(state: NodeState, awaited: Awaited): boolean {
-  const { rpcId, answer } = awaited;
-  switch (answer.kind) {
-    case "page":
-      return state.walletSend.collectionPins(rpcId, answer.request) !== undefined;
-    case "proof":
-      return state.walletSend.isProving(rpcId, answer.request);
-    case "hydration":
-      return state.ledger.hydrationQuery(rpcId)?.equals(answer.request) ?? false;
-  }
-}
-
-/** An awaited answer came: its deadline goes, and fires stale. */
-function answered(state: NodeState, answer: Answer): NodeState {
-  return { ...state, deadlines: state.deadlines.retain((_, a) => !sameAnswer(a.answer, answer)) };
-}
-
-/** Nothing of the send's is awaited any more. */
-function forgetDeadlines(state: NodeState, rpcId: RpcId): NodeState {
-  return { ...state, deadlines: state.deadlines.retain((_, a) => a.rpcId !== rpcId) };
-}
-
 /** A send's hydration ended: its deadline goes. */
 function hydrationEnded(state: NodeState, rpcId: RpcId): NodeState {
-  return {
-    ...state,
-    deadlines: state.deadlines.retain((_, a) => a.rpcId !== rpcId || a.answer.kind !== "hydration"),
-  };
+  return { ...state, deadlines: state.deadlines.retain((_, a) => a.rpcId !== rpcId) };
 }
 
 /** The network's reports, as partial-ledger sync's Actions. */
@@ -703,30 +474,50 @@ export function hydrationQuery(
   };
 }
 
-/** Wallet send's Outputs become the node's Actions, in order. */
-function lowerWalletSend(output: WalletSendOutput): NodeAction {
-  switch (output.kind) {
-    case "wallet_send.collect":
-      return { kind: "node.collect", request: output.request };
-    case "wallet_send.scan_mempool":
-      return { kind: "node.scan_mempool", request: output.request };
-    case "wallet_send.prove":
-      return { kind: "node.prove", request: output.request };
-    case "wallet_send.restart":
-      return { kind: "node.start", rpcId: output.rpcId };
-    case "wallet_send.hydration_query":
-      return {
-        kind: "node.hydration_query",
-        rpcId: output.rpcId,
-        anchorRoot: output.anchorRoot,
-        selectionError: output.selectionError,
-      };
-    case "wallet_send.hydration_forget":
-      return { kind: "node.hydration_forget", rpcId: output.rpcId };
-    case "wallet_send.submit":
-      return { kind: "node.submit", tx: output.tx };
-    case "wallet_send.respond":
-      return { kind: "node.respond", rpcId: output.rpcId, response: output.response };
+/**
+ * What wallet send's own State cannot say of a start. Not while the send's
+ * probe is out or its results are being stored: a collection started then
+ * would outlive the hydration, whose own retry would then be refused.
+ */
+function maySend(state: NodeState, action: WalletSendAction): boolean {
+  if (action.kind !== "wallet_send.start") return true;
+  return rpcPending(state, action.rpcId) && !hydrating(state, action.rpcId);
+}
+
+/** What wallet send is told of the rest of the node. */
+function sendFacts(state: NodeState, action: WalletSendAction, now: Timestamp): SendFacts {
+  switch (action.kind) {
+    case "wallet_send.start":
+      return { kind: "start", plan: planStart(state, action.rpcId, now) };
+    case "wallet_send.persisted_page": {
+      const { request, result } = action;
+      const guard = collectionGuard(state, request.rpcId, request.requestId);
+      const spent = new Set<Commitment>();
+      if (
+        result.ok &&
+        guard === "continue" &&
+        validatePersistedChunk(request, result.chunk) === undefined
+      ) {
+        for (const [c] of result.chunk.utxos) if (state.mempool.hasSpend(c)) spent.add(c);
+      }
+      return { kind: "page", guard, spent };
+    }
+    case "wallet_send.scan_mempool": {
+      const { rpcId, requestId, cursor, maxScanPositions, maxMatches } = action.request;
+      const guard = collectionGuard(state, rpcId, requestId);
+      const chunk =
+        guard === "continue"
+          ? state.mempool.ownedOutputsChunk(cursor, maxScanPositions, maxMatches)
+          : undefined;
+      return { kind: "mempool_page", guard, chunk };
+    }
+    case "wallet_send.proved":
+      return { kind: "proved", rpcPending: rpcPending(state, action.rpcId) };
+    case "wallet_send.cancel":
+    case "wallet_send.continue_scans":
+    case "wallet_send.expired":
+    case "wallet_send.rejected":
+      return { kind: "none" };
   }
 }
 

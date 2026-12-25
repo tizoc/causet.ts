@@ -10,13 +10,14 @@
 // they prove (partial-ledger sync).
 //
 // - `state.ts`: wallet send's lifecycle State and its transitions.
-// - `wallet-send.ts`: the component. What it needs to know of the rest of
-//   the node arrives in its Actions; what it asks of it leaves as Outputs.
+// - `wallet-send.ts`: the component, with the I/O of its lifecycle: pages,
+//   proofs and their deadlines. What it needs to know of the rest of the
+//   node it is told as facts; what it asks of it leaves as Outputs.
 // - `partial-ledger.ts`: the probe lifecycle and wallet-spend hydration.
 // - `peers.ts`: the network layer: connections, request IDs, timeouts.
 // - `node.ts`: the root, holding the rest of the node (RPC requests, the
-//   chain's root, the mempool), computing its children's context, lowering
-//   their Outputs, and owning the node's own I/O.
+//   chain's root, the mempool), computing what its children are told of it,
+//   lowering their Outputs, and answering RPCs.
 // - `full-peer.ts`: a full peer, a node of its own, honest or faulty.
 // - `ledger.ts`: the ledger as a Merkle tree, and the probe's messages.
 // - `mempool.ts` and `domain.ts`: the mempool and the domain values.

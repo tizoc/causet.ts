@@ -156,7 +156,7 @@ const secondarySlot = child<AppState>()("secondary", composite);
 // One lowerer for both mounts: the slot says which one reported.
 function lowerComposite(
   output: CompositeOutput,
-  port: Port<AppAction>,
+  port: Port<AppAction, AppState>,
   slot: Child<AppState, typeof composite>,
 ): void {
   port.emitAction({ kind: "app.reported", slot: slot.name, value: output.value });

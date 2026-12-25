@@ -72,3 +72,88 @@ test("a payload is read back only as its own type", () => {
   assert.equal(payloadKind(payload), "lamp.dim");
   assert.throws(() => never.kind(undefined as never), /never/);
 });
+
+type StreamAction =
+  | {
+      readonly kind: "stream.received";
+      readonly frame: { readonly seqNo: number; readonly route: string };
+      readonly items: readonly number[];
+      readonly epoch: number;
+    }
+  | { readonly kind: "stream.closed"; readonly why: number };
+
+test("a log field may be worked out from the message, when an observer reads it", () => {
+  let read = 0;
+  const streamAction = message<StreamAction>("stream.action", {
+    fields: {
+      "stream.received": [
+        { as: "seq", get: (m) => m.frame.seqNo },
+        { as: "route", get: (m) => m.frame.route, display: true },
+        { as: "quoted", get: (m) => m.frame.route },
+        { as: "count", get: (m) => m.items.length },
+        "epoch",
+        {
+          as: "behind",
+          get: (m) => {
+            read++;
+            return m.epoch + 1 < m.frame.seqNo;
+          },
+        },
+        { as: "version", get: () => 2 },
+      ],
+      // @ts-expect-error: a value worked out needs a name
+      "stream.closed": [{ get: (m) => m.why }],
+    },
+  });
+  const received: StreamAction = {
+    kind: "stream.received",
+    frame: { seqNo: 9, route: "a/b" },
+    items: [4, 5],
+    epoch: 3,
+  };
+  assert.equal(streamAction.kind(received), "stream.received");
+  assert.equal(read, 0);
+  assert.deepEqual(streamAction.fields(received), [
+    ["seq", "9"],
+    ["route", "a/b"],
+    ["quoted", '"a/b"'],
+    ["count", "2"],
+    ["epoch", "3"],
+    ["behind", "true"],
+    ["version", "2"],
+  ]);
+  assert.equal(read, 1);
+});
+
+type LinkAction =
+  | { readonly kind: "link.up"; readonly peer: number; readonly addr: string; readonly at: number }
+  | { readonly kind: "link.down"; readonly peer: number }
+  | { readonly kind: "link.seen"; readonly peer: number; readonly at: number }
+  | { readonly kind: "link.quiet"; readonly peer: number }
+  | { readonly kind: "link.tick" }
+  | { readonly kind: "link.lamp"; readonly lamp: LampAction };
+
+test("shared log fields are logged by the kinds that have them", () => {
+  const linkAction = message<LinkAction>("link.action", {
+    sharedFields: [
+      { field: "addr", display: true },
+      { field: "peer", as: "id" },
+    ],
+    fields: { "link.seen": ["at"], "link.quiet": [] },
+    nested: { "link.lamp": { field: "lamp", message: lampAction } },
+  });
+  const fields = (action: LinkAction) => linkAction.fields(action);
+  assert.deepEqual(fields({ kind: "link.up", peer: 7, addr: "a:1", at: 3 }), [
+    ["addr", "a:1"],
+    ["id", "7"],
+  ]);
+  assert.deepEqual(fields({ kind: "link.down", peer: 7 }), [["id", "7"]]);
+  assert.deepEqual(fields({ kind: "link.seen", peer: 7, at: 3 }), [["at", "3"]]);
+  assert.deepEqual(fields({ kind: "link.quiet", peer: 7 }), []);
+  assert.deepEqual(fields({ kind: "link.tick" }), []);
+  assert.deepEqual(fields({ kind: "link.lamp", lamp: { kind: "lamp.dim", percent: 5 } }), [
+    ["percent", "5"],
+  ]);
+  // @ts-expect-error: no kind has the field
+  message<LinkAction>("link.action", { sharedFields: ["nowhere"] });
+});

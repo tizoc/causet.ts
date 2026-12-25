@@ -28,6 +28,7 @@ export {
   type ChildCall,
   type Component,
   type ComponentDef,
+  type ComputeFacts,
   type Ctx,
   child,
   component,
@@ -35,6 +36,7 @@ export {
   type EffectCtx,
   type EffectOf,
   type Emission,
+  type FactsOf,
   field,
   identityLens,
   type Lens,
@@ -45,9 +47,11 @@ export {
   optionalLens,
   Path,
   type Port,
+  type ReadsFacts,
   type Registrar,
   rootPath,
   type ServiceOf,
+  type SlotBinding,
   type StateOf,
 } from "./component.ts";
 export * as Debug from "./debug.ts";
@@ -64,6 +68,7 @@ export {
 export { Harness, type Reduction } from "./harness.ts";
 export { type ExecutionId, RequestId, type SessionId, type Timestamp } from "./ids.ts";
 export {
+  type FieldNameOf,
   type FieldSpec,
   type KindOf,
   type Level,
