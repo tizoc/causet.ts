@@ -5,7 +5,10 @@
 // example's output, which the OCaml port checks too. Root guards, slot
 // guards and their order decide alike: `conformance/guards.txt` is the
 // output of the Rust port's conformance_guards example, on the tree of
-// `support/guarded.ts`. And messages print alike:
+// `support/guarded.ts`. Facts are computed at the same moments, from the same
+// State, and an Action a port sends to a child takes the same place:
+// `conformance/facts.txt` is the output of the Rust port's conformance_facts
+// example, on the tree of `support/told.ts`. And messages print alike:
 // `conformance/messages.txt` is the output of the Rust port's
 // conformance_messages example.
 
@@ -37,7 +40,8 @@ import {
   rootPath,
   Store,
 } from "../src/index.ts";
-import { type Origin, type SentFrom, TraceLog } from "../src/observers/index.ts";
+import { causalExecutionId } from "../src/meta.ts";
+import { type Execution, type Origin, type SentFrom, TraceLog } from "../src/observers/index.ts";
 import { timerFired } from "../src/timer.ts";
 import {
   type AppServices,
@@ -58,6 +62,7 @@ import {
   spareNever,
   sparePath,
 } from "./support/guarded.ts";
+import * as told from "./support/told.ts";
 
 function origin(o: Origin | undefined): string {
   if (o === undefined) return "-";
@@ -263,6 +268,90 @@ function guardsTrace(): string {
 test("root guards decide as in the Rust port", () => {
   const expected = readFileSync(new URL("conformance/guards.txt", import.meta.url), "utf8");
   assert.deepEqual(guardsTrace().split("\n"), expected.split("\n"));
+});
+
+function factsTrace(): string {
+  const { keep, lines, take } = told;
+  lines.length = 0;
+  const start = (e: Execution): void => {
+    lines.push(
+      `exec ${e.meta.id} time ${e.meta.time} ${category[e.category]} ${e.path} ${e.kind} causal ${causalExecutionId(e.meta)} origin ${origin(e.meta.origin)} answers ${e.answers ?? "-"} depth ${e.meta.depth}`,
+    );
+  };
+  const finish = (e: Execution): void => void lines.push(`finish ${e.meta.id}`);
+  const settled = (e: Execution): void => void lines.push(`settled ${e.meta.id}`);
+
+  const registry = new Registry<told.AppState, undefined>();
+  registry.root(told.app);
+  const historyPath = rootPath(told.app).child(told.historySlot);
+  registry.admit(historyPath, (_root, _state, { n }) => n !== 15);
+  const protocol = registry.freezeOrThrow();
+  const { sink, inbox } = eventBus(protocol, { workerCapacity: 16 });
+  // Moves on by one at each reading, so the trace tells every reading apart.
+  let ticks = 1_000;
+  const clock = {
+    now: () => {
+      ticks += 1;
+      return ticks;
+    },
+  };
+  const state = told.emptyApp;
+  const store = Store.createOrThrow(protocol, { state, services: undefined, inbox, clock });
+  store.addObserver({
+    actionStart: start,
+    actionFinish: finish,
+    actionSettled: settled,
+    effectStart: start,
+    effectFinish: finish,
+    eventStart: start,
+    eventFinish: finish,
+    eventSettled: settled,
+    actionRefused: (r) =>
+      void lines.push(`refused ${r.path} ${r.kind} ${sent(r.sent)} by ${r.by} at ${r.time}`),
+    inlineAction: (i) => void lines.push(`inline ${i.path} ${i.kind} within ${i.within}`),
+    facts: (i) =>
+      void lines.push(
+        `facts ${i.path} ${formatInstance(i.instance)} for ${i.at} Told ${debugValue(i.facts)}`,
+      ),
+  });
+  const app = protocol.resolveOrThrow(rootPath(told.app));
+  const worker = protocol.resolveOrThrow(rootPath(told.app).child(told.workerSlot));
+  const history = protocol.resolveOrThrow(historyPath);
+  const spare = protocol.resolveOrThrow(rootPath(told.app).child(told.spareSlot));
+  const drain = (): void => assert.ok(store.drainEvents(16).ok);
+
+  lines.push("scenario facts");
+  // From outside, admitted and refused by each check: none are computed for
+  // a refused Action.
+  store.dispatchOrThrow(worker, take(1));
+  store.dispatchOrThrow(worker, take(13));
+  for (const n of [14, 15, 2]) store.dispatchOrThrow(history, keep(n));
+  store.dispatchOrThrow(spare, keep(3));
+  // The worker's own queue, its Output straight to a sibling, and its
+  // Effect's child; then its answer, straight to the worker's part.
+  store.dispatchOrThrow(worker, { kind: "worker.spread", n: 20 });
+  drain();
+  // Queued by the parent.
+  store.dispatchOrThrow(app, { kind: "app.send", n: 30 });
+  // Inline, two levels deep, with Outputs lowered inside the calls.
+  store.dispatchOrThrow(app, { kind: "app.call", n: 40 });
+  drain();
+  store.dispatchOrThrow(worker, { kind: "worker.call_part", n: 60 });
+  // An Event no Effect asked for.
+  assert.ok(sink.trySendTo(worker, told.answered, { kind: "worker.answered", n: 70 }).ok);
+  drain();
+
+  const s = store.state;
+  const ints = (l: readonly number[]): string => `[${l.join(", ")}]`;
+  lines.push(
+    `state limit ${s.limit} taken ${ints(s.worker.taken)} part ${ints(s.worker.part)} history ${ints(s.history)}`,
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+test("facts are computed as in the Rust port", () => {
+  const expected = readFileSync(new URL("conformance/facts.txt", import.meta.url), "utf8");
+  assert.deepEqual(factsTrace().split("\n"), expected.split("\n"));
 });
 
 test("the shop's messages print in Rust's Debug form", () => {
